@@ -1,0 +1,1047 @@
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cbc::cipher::{BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use md5::{Digest, Md5};
+use num_bigint::BigUint;
+use reqwest::header::{COOKIE, HeaderMap, REFERER, SET_COOKIE, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::{
+    model::{Collection, Lyric, Media, MediaKind, Preview, Quality, Source},
+    network::{Interrupted, Transport, retryable_status},
+    storage::credentials,
+};
+
+const SITE: &str = "https://music.163.com";
+const INTERFACE: &str = "https://interface.music.163.com";
+
+#[derive(Clone, Debug)]
+pub struct SignInRequired;
+impl std::fmt::Display for SignInRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("请登录网易云音乐")
+    }
+}
+impl std::error::Error for SignInRequired {}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Profile {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Session {
+    profile: Profile,
+    cookie: String,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct QrState {
+    pub status: QrStatus,
+    pub image: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrStatus {
+    #[default]
+    Idle,
+    Waiting,
+    Scanned,
+    Confirmed,
+    Expired,
+    Failed,
+}
+
+#[derive(Clone)]
+pub struct Netease {
+    pub transport: Transport,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    session: Mutex<Option<Session>>,
+    changes: watch::Sender<Option<u64>>,
+    qr: watch::Sender<QrState>,
+    qr_work: tokio::sync::Mutex<CancellationToken>,
+    device_id: String,
+}
+
+enum Protocol {
+    Web,
+    Eapi(&'static str),
+}
+
+impl Protocol {
+    const APP: Self = Self::Eapi(INTERFACE);
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Catalog {
+    pub items: Vec<Collection>,
+    pub more: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CatalogKind {
+    Podcasts,
+    Playlists,
+    Albums,
+}
+
+pub struct StreamLocation {
+    pub url: Url,
+    pub extension: Option<String>,
+    pub preview: Option<Preview>,
+}
+
+#[derive(Debug)]
+pub struct MediaUnavailable;
+
+impl std::fmt::Display for MediaUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("暂无可播音源")
+    }
+}
+
+impl std::error::Error for MediaUnavailable {}
+
+impl Netease {
+    pub fn new(transport: Transport) -> Result<Self> {
+        let session: Option<Session> = match credentials::read(credentials::ACCOUNT) {
+            Ok(Some(raw)) => serde_json::from_str(&raw).ok(),
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("Longa: 无法读取账号凭据：{error}");
+                None
+            }
+        };
+        let (changes, _) = watch::channel(session.as_ref().map(|value| value.profile.id));
+        let (qr, _) = watch::channel(QrState::default());
+        Ok(Self {
+            transport,
+            inner: Arc::new(Inner {
+                session: Mutex::new(session),
+                changes,
+                qr,
+                qr_work: tokio::sync::Mutex::new(CancellationToken::new()),
+                device_id: token(24)?,
+            }),
+        })
+    }
+
+    pub fn profile(&self) -> Option<Profile> {
+        self.inner
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|value| value.profile.clone())
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Option<u64>> {
+        self.inner.changes.subscribe()
+    }
+
+    pub fn qr(&self) -> QrState {
+        self.inner.qr.borrow().clone()
+    }
+
+    fn session(&self) -> Option<Session> {
+        self.inner.session.lock().unwrap().clone()
+    }
+
+    fn account(&self) -> Result<Session> {
+        self.session().ok_or_else(|| SignInRequired.into())
+    }
+
+    fn save_session(&self, session: Option<Session>) -> Result<()> {
+        match &session {
+            Some(session) => {
+                credentials::write(credentials::ACCOUNT, &serde_json::to_string(session)?)
+                    .context("无法保存网易云凭据")?;
+            }
+            None => credentials::delete(credentials::ACCOUNT).context("无法清除网易云凭据")?,
+        }
+        let account = session.as_ref().map(|value| value.profile.id);
+        *self.inner.session.lock().unwrap() = session;
+        self.inner.changes.send_replace(account);
+        Ok(())
+    }
+
+    pub async fn import_cookie(&self, pasted: &str) -> Result<Profile> {
+        let mut work = self.inner.qr_work.lock().await;
+        let session = self.verify_cookie(clean_cookie(pasted)?).await?;
+        self.save_session(Some(session.clone()))?;
+        work.cancel();
+        *work = CancellationToken::new();
+        self.inner.qr.send_replace(QrState::default());
+        Ok(session.profile)
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        let mut work = self.inner.qr_work.lock().await;
+        work.cancel();
+        *work = CancellationToken::new();
+        self.inner.qr.send_replace(QrState::default());
+        let previous = self.session();
+        self.save_session(None)?;
+        if let Some(previous) = previous {
+            let client = self.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .call(
+                        Protocol::APP,
+                        "/api/logout",
+                        json!({}),
+                        Some(&previous.cookie),
+                    )
+                    .await;
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn start_qr(&self) -> Result<QrState> {
+        let mut work = self.inner.qr_work.lock().await;
+        work.cancel();
+        *work = CancellationToken::new();
+        let cancellation = work.clone();
+        let response = self
+            .call(
+                Protocol::APP,
+                "/api/login/qrcode/unikey",
+                json!({"type": 3}),
+                None,
+            )
+            .await?;
+        let key = response
+            .get("unikey")
+            .and_then(Value::as_str)
+            .context("网易云未返回二维码")?
+            .to_owned();
+        let mut target = Url::parse("https://music.163.com/login")?;
+        target.query_pairs_mut().append_pair("codekey", &key);
+        let image = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(qr_image(target.as_str())?)
+        );
+        self.set_qr(QrStatus::Waiting, Some(image.clone()), None);
+        let client = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.poll_qr(key, image, cancellation.clone()).await
+                && !cancellation.is_cancelled()
+            {
+                client.set_qr(QrStatus::Failed, None, Some(error.to_string()));
+            }
+        });
+        Ok(self.qr())
+    }
+
+    fn set_qr(&self, status: QrStatus, image: Option<String>, error: Option<String>) {
+        self.inner.qr.send_replace(QrState {
+            status,
+            image,
+            error,
+        });
+    }
+
+    async fn poll_qr(
+        &self,
+        key: String,
+        image: String,
+        cancellation: CancellationToken,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Ok(()),
+                result = async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    self.request(
+                        Protocol::APP, "/api/login/qrcode/client/login",
+                        json!({"key": key, "type": 3}), None,
+                    ).await
+                } => result?,
+            };
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            let (body, cookies) = result;
+            if Instant::now() >= deadline || number(&body["code"]) == Some(800) {
+                self.set_qr(QrStatus::Expired, None, None);
+                return Ok(());
+            }
+            match number(&body["code"]) {
+                Some(801) => self.set_qr(QrStatus::Waiting, Some(image.clone()), None),
+                Some(802) => self.set_qr(QrStatus::Scanned, Some(image.clone()), None),
+                Some(803) => {
+                    let values = cookies
+                        .iter()
+                        .filter_map(|value| value.split(';').next())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let cookie = clean_cookie(&values)
+                        .or_else(|_| clean_cookie(body["cookie"].as_str().unwrap_or("")))
+                        .context("扫码授权后未收到登录凭据")?;
+                    let session = self.verify_cookie(cookie).await?;
+                    let _work = self.inner.qr_work.lock().await;
+                    if !cancellation.is_cancelled() {
+                        self.save_session(Some(session))?;
+                        self.set_qr(QrStatus::Confirmed, None, None);
+                    }
+                    return Ok(());
+                }
+                _ => bail!("网易云暂时无法确认扫码状态，请重新生成二维码"),
+            }
+        }
+    }
+
+    async fn verify_cookie(&self, cookie: String) -> Result<Session> {
+        let result = self
+            .call(
+                Protocol::Web,
+                "/api/nuser/account/get",
+                json!({}),
+                Some(&cookie),
+            )
+            .await?;
+        let profile = &result["profile"];
+        let id = number(&profile["userId"])
+            .filter(|id| *id != 0)
+            .context("登录凭据已失效，请重新登录")?;
+        let name = text(&profile["nickname"])
+            .unwrap_or("网易云音乐")
+            .to_owned();
+        Ok(Session {
+            profile: Profile { id, name },
+            cookie,
+        })
+    }
+
+    pub async fn liked_ids(&self) -> Result<Vec<u64>> {
+        let user = self.account()?;
+        let body = self
+            .call(
+                Protocol::APP,
+                "/api/song/like/get",
+                json!({"uid": user.profile.id}),
+                Some(&user.cookie),
+            )
+            .await?;
+        Ok(rows(&body["ids"]).iter().filter_map(number).collect())
+    }
+
+    pub async fn set_like(&self, id: u64, like: bool) -> Result<()> {
+        let user = self.account()?;
+        self.call(
+            Protocol::Web,
+            "/api/radio/like",
+            json!({"trackId": id, "like": like, "alg": "itembased", "time": "3"}),
+            Some(&user.cookie),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn user_playlists(&self, user: &Session, offset: usize) -> Result<Value> {
+        self.call(
+            Protocol::Web,
+            "/api/user/playlist",
+            json!({"uid": user.profile.id, "limit": 50, "offset": offset, "includeVideo": false}),
+            Some(&user.cookie),
+        )
+        .await
+    }
+
+    async fn likes_playlist(&self, user: &Session) -> Result<u64> {
+        self.user_playlists(user, 0).await?["playlist"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| {
+                number(&item["specialType"]) == Some(5)
+                    && number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
+                        == Some(user.profile.id)
+            })
+            .and_then(|item| number(&item["id"]))
+            .context("找不到你的喜欢歌单")
+    }
+
+    pub async fn newest_like(&self) -> Result<Option<Media>> {
+        let user = self.account()?;
+        let pid = self.likes_playlist(&user).await?;
+        let ids = self.playlist_refs(pid, Some(&user.cookie), true).await?;
+        let Some(id) = ids.first().copied() else {
+            return Ok(None);
+        };
+        Ok(self
+            .details(vec![id], Some(&user.cookie))
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    pub async fn songs(&self, source: &Source) -> Result<Vec<Media>> {
+        let user = self.account()?;
+        let cookie = Some(user.cookie.as_str());
+        let tracks = match source {
+            Source::Likes => {
+                let pid = self.likes_playlist(&user).await?;
+                return self
+                    .details(self.playlist_refs(pid, cookie, true).await?, cookie)
+                    .await;
+            }
+            Source::Playlist(pid) => {
+                return self
+                    .details(self.playlist_refs(*pid, cookie, false).await?, cookie)
+                    .await;
+            }
+            Source::Daily => {
+                let body = self
+                    .call(
+                        Protocol::Web,
+                        "/api/v3/discovery/recommend/songs",
+                        json!({}),
+                        cookie,
+                    )
+                    .await?;
+                rows(&body["data"]["dailySongs"])
+                    .iter()
+                    .filter_map(song)
+                    .collect()
+            }
+            Source::Fm => {
+                let body = self
+                    .call(Protocol::Web, "/api/v1/radio/get", json!({}), cookie)
+                    .await?;
+                rows(&body["data"])
+                    .iter()
+                    .filter_map(|value| song(unwrapped_song(value)))
+                    .collect()
+            }
+            Source::Album(id) => {
+                let body = self
+                    .call(
+                        Protocol::Web,
+                        &format!("/api/v1/album/{id}"),
+                        json!({}),
+                        cookie,
+                    )
+                    .await?;
+                rows(&body["songs"]).iter().filter_map(song).collect()
+            }
+            Source::Podcast(id) => {
+                let mut episodes = Vec::new();
+                loop {
+                    let body = self.call(Protocol::Eapi(SITE), "/api/v1/dj/program/byradio",
+                        json!({"radioId": id, "limit": 50, "offset": episodes.len(), "asc": false}), cookie).await?;
+                    let batch = rows(&body["programs"]);
+                    let offset = episodes.len();
+                    episodes.extend(batch.iter().map(episode));
+                    if !body["more"].as_bool().unwrap_or(false)
+                        || batch.is_empty()
+                        || offset >= 9_950
+                    {
+                        break;
+                    }
+                }
+                episodes.into_iter().flatten().collect()
+            }
+            Source::Heart => bail!("请用心动模式按钮获取推荐"),
+        };
+        Ok(tracks)
+    }
+
+    pub async fn heart(&self, seed: Option<u64>) -> Result<Vec<Media>> {
+        let user = self.account()?;
+        let pid = self.likes_playlist(&user).await?;
+        let likes = self.playlist_refs(pid, Some(&user.cookie), true).await?;
+        let seed = seed
+            .filter(|seed| likes.contains(seed))
+            .or(likes.first().copied())
+            .context("先喜欢一首歌，再开启心动模式")?;
+        let body = self.call(Protocol::APP, "/api/playmode/intelligence/list",
+            json!({"songId": seed, "playlistId": pid, "startMusicId": seed, "type": "fromPlayOne", "count": 1}),
+            Some(&user.cookie)).await?;
+        let items: Vec<_> = rows(&body["data"])
+            .iter()
+            .filter_map(|value| song(unwrapped_song(value)))
+            .collect();
+        ensure!(!items.is_empty(), "暂时没有心动推荐");
+        Ok(items)
+    }
+
+    async fn playlist_refs(
+        &self,
+        pid: u64,
+        cookie: Option<&str>,
+        newest: bool,
+    ) -> Result<Vec<u64>> {
+        let body = self
+            .call(
+                Protocol::APP,
+                "/api/v6/playlist/detail",
+                json!({"id": pid, "n": 100_000, "s": 0}),
+                cookie,
+            )
+            .await?;
+        let playlist = &body["playlist"];
+        let mut items: Vec<_> = rows(&playlist["trackIds"])
+            .iter()
+            .filter_map(|value| {
+                Some((
+                    number(&value["id"]).or_else(|| number(value))?,
+                    number(&value["at"]).unwrap_or_default(),
+                ))
+            })
+            .collect();
+        if items.is_empty() {
+            items = rows(&playlist["tracks"])
+                .iter()
+                .filter_map(|value| Some((number(&value["id"])?, 0)))
+                .collect();
+        }
+        if newest {
+            items.sort_by_key(|&(_, timestamp)| std::cmp::Reverse(timestamp));
+        }
+        Ok(items.into_iter().map(|(id, _)| id).collect())
+    }
+
+    async fn details(&self, ids: Vec<u64>, cookie: Option<&str>) -> Result<Vec<Media>> {
+        let batches: Vec<_> = ids.chunks(150).map(<[u64]>::to_vec).collect();
+        let calls = stream::iter(batches.into_iter().map(|batch| async move {
+            let queries: Vec<_> = batch.iter().map(|id| json!({"id": id})).collect();
+            let body = self
+                .call(
+                    Protocol::Web,
+                    "/api/v3/song/detail",
+                    json!({"c": serde_json::to_string(&queries)?}),
+                    cookie,
+                )
+                .await?;
+            let by_id: std::collections::HashMap<_, _> = rows(&body["songs"])
+                .iter()
+                .filter_map(song)
+                .map(|media| (media.id, media))
+                .collect();
+            Ok::<Vec<Media>, anyhow::Error>(
+                batch
+                    .iter()
+                    .filter_map(|id| by_id.get(id).cloned())
+                    .collect(),
+            )
+        }));
+        let batches: Vec<_> = calls.buffered(3).try_collect().await?;
+        Ok(batches.into_iter().flatten().collect())
+    }
+
+    pub async fn catalog(&self, kind: CatalogKind, offset: usize) -> Result<Catalog> {
+        let user = self.account()?;
+        let cookie = Some(user.cookie.as_str());
+        let (body, field) = match kind {
+            CatalogKind::Podcasts => (
+                self.call(
+                    Protocol::Web,
+                    "/api/djradio/get/subed",
+                    json!({"limit": 30, "offset": offset, "total": true}),
+                    cookie,
+                )
+                .await?,
+                "djRadios",
+            ),
+            CatalogKind::Albums => (
+                self.call(
+                    Protocol::Web,
+                    "/api/album/sublist",
+                    json!({"limit": 30, "offset": offset, "total": true}),
+                    cookie,
+                )
+                .await?,
+                "data",
+            ),
+            CatalogKind::Playlists => (self.user_playlists(&user, offset).await?, "playlist"),
+        };
+        let items = rows(&body[field])
+            .iter()
+            .filter(|item| {
+                !matches!(kind, CatalogKind::Playlists)
+                    || item["subscribed"].as_bool().unwrap_or(false)
+                    || number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
+                        != Some(user.profile.id)
+            })
+            .filter_map(|value| {
+                let credit = text(&value["creator"]["nickname"])
+                    .or_else(|| text(&value["dj"]["nickname"]))
+                    .or_else(|| text(&value["artist"]["name"]))
+                    .unwrap_or_default();
+                Some(Collection {
+                    id: number(&value["id"])?,
+                    title: text(&value["name"])?.to_owned(),
+                    detail: credit.to_owned(),
+                    cover: cover(value),
+                })
+            })
+            .collect();
+        Ok(Catalog {
+            items,
+            more: body["more"]
+                .as_bool()
+                .or_else(|| body["hasMore"].as_bool())
+                .unwrap_or(false),
+        })
+    }
+
+    pub async fn lyrics(&self, id: u64) -> Result<Vec<Lyric>> {
+        let user = self.session();
+        let body = self.call(Protocol::APP, "/api/song/lyric/v1",
+            json!({"id": id, "cp": false, "tv": 0, "lv": 0, "rv": 0, "kv": 0, "yv": 0, "ytv": 0, "yrv": 0}),
+            user.as_ref().map(|user| user.cookie.as_str())).await?;
+        let original = text(&body["lrc"]["lyric"]).unwrap_or_default();
+        let translation = parse_lyric(text(&body["tlyric"]["lyric"]).unwrap_or_default());
+        let translations: std::collections::HashMap<_, _> = translation
+            .into_iter()
+            .filter_map(|line| Some((line.time_ms?, line.text)))
+            .collect();
+        let mut lines = parse_lyric(original);
+        for line in &mut lines {
+            line.translation = line
+                .time_ms
+                .and_then(|time| translations.get(&time))
+                .cloned();
+        }
+        Ok(lines)
+    }
+
+    pub async fn media_url(&self, id: u64, quality: Quality) -> Result<StreamLocation> {
+        let user = self.session();
+        let cookie = user.as_ref().map(|user| user.cookie.as_str());
+        let levels = [
+            Some(quality),
+            (quality != Quality::Standard).then_some(Quality::Standard),
+        ];
+        let mut preview = None;
+        for quality in levels.into_iter().flatten() {
+            let response = self.call(Protocol::APP, "/api/song/enhance/player/url/v1",
+                json!({"ids": format!("[{id}]"), "level": quality.level(), "encodeType": "flac"}),
+                cookie).await;
+            let body = match response {
+                Ok(body) => body,
+                Err(_) if preview.is_some() => break,
+                Err(error) => return Err(error),
+            };
+            let Some(item) = rows(&body["data"]).first() else {
+                continue;
+            };
+            let Some(url) = text(&item["url"]) else {
+                continue;
+            };
+            let window = &item["freeTrialInfo"];
+            let excerpt = if window.is_null() {
+                None
+            } else if let (Some(start_ms), Some(end_ms)) = (
+                number(&window["start"]).and_then(|seconds| seconds.checked_mul(1000)),
+                number(&window["end"]).and_then(|seconds| seconds.checked_mul(1000)),
+            ) && start_ms < end_ms
+            {
+                Some(Preview { start_ms, end_ms })
+            } else {
+                continue;
+            };
+            let location = StreamLocation {
+                url: Url::parse(url).context("网易云返回了无效的音源地址")?,
+                extension: text(&item["type"]).map(str::to_owned),
+                preview: excerpt,
+            };
+            if location.preview.is_none() {
+                return Ok(location);
+            }
+            preview.get_or_insert(location);
+        }
+        preview.ok_or_else(|| MediaUnavailable.into())
+    }
+
+    async fn call(
+        &self,
+        protocol: Protocol,
+        path: &str,
+        data: Value,
+        cookie: Option<&str>,
+    ) -> Result<Value> {
+        let (body, _) = self.request(protocol, path, data, cookie).await?;
+        if let Some(code) = number(&body["code"]) {
+            match code {
+                200 => {}
+                301 | 401 => return Err(SignInRequired.into()),
+                408 | 429 | 500..=599 => {
+                    return Err(Interrupted::with_message(format!(
+                        "网易云暂时无法响应（{code}）"
+                    )));
+                }
+                _ => bail!("网易云请求失败（{code}）"),
+            }
+        }
+        Ok(body)
+    }
+
+    async fn request(
+        &self,
+        protocol: Protocol,
+        path: &str,
+        mut data: Value,
+        cookie: Option<&str>,
+    ) -> Result<(Value, Vec<String>)> {
+        let mut headers = HeaderMap::new();
+        let csrf = cookie
+            .and_then(|cookie| cookie_value(cookie, "__csrf"))
+            .unwrap_or("");
+        let session_cookie = cookie.unwrap_or_default();
+        let suffix = path.strip_prefix("/api").context("网易云接口路径无效")?;
+        data["e_r"] = json!(false);
+        headers.insert(REFERER, format!("{SITE}/").parse()?);
+        let (url, form) = match protocol {
+            Protocol::Web => {
+                headers.insert(USER_AGENT, "Mozilla/5.0 AppleWebKit/537.36 Longa".parse()?);
+                headers.insert(
+                    COOKIE,
+                    format!("os=pc; deviceId={}; {session_cookie}", self.inner.device_id)
+                        .parse()?,
+                );
+                data["csrf_token"] = json!(csrf);
+                (format!("{SITE}/weapi{suffix}"), weapi(&data)?)
+            }
+            Protocol::Eapi(domain) => {
+                headers.insert(USER_AGENT, "Mozilla/5.0 Longa".parse()?);
+                let mut device = json!({
+                    "os": "pc", "appver": "3.1.17.204416",
+                    "osver": "Microsoft-Windows-10-Professional-build-19045-64bit",
+                    "channel": "netease", "versioncode": "140",
+                    "deviceId": self.inner.device_id, "__csrf": csrf,
+                    "requestId": format!("{}_{}", epoch_ms(), token(2)?),
+                });
+                if let Some(value) = cookie_value(session_cookie, "MUSIC_U") {
+                    device["MUSIC_U"] = json!(value);
+                }
+                let header = device
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key, value.as_str().unwrap_or_default()))
+                    .map(|(key, value)| {
+                        format!(
+                            "{key}={}",
+                            url::form_urlencoded::byte_serialize(value.as_bytes())
+                                .collect::<String>()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                headers.insert(COOKIE, header.parse()?);
+                data["header"] = device;
+                (format!("{domain}/eapi{suffix}"), eapi(path, &data)?)
+            }
+        };
+        let response = self
+            .transport
+            .post_form(Url::parse(&url)?, headers, form)
+            .await?;
+        let status = response.response.status();
+        if retryable_status(status) {
+            return Err(Interrupted::with_message(format!(
+                "网易云暂时无法响应（HTTP {}）",
+                status.as_u16()
+            )));
+        }
+        ensure!(status.is_success(), "网易云响应 HTTP {}", status.as_u16());
+        let cookies = response
+            .response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
+        let bytes = response.bytes(20 * 1024 * 1024).await?;
+        let body = serde_json::from_slice(&bytes).context("网易云返回了无法读取的响应")?;
+        Ok((body, cookies))
+    }
+}
+
+fn clean_cookie(pasted: &str) -> Result<String> {
+    let pasted = pasted.trim();
+    let cookie = cookie_value(pasted, "MUSIC_U").context("请输入含 MUSIC_U 的网易云 Cookie")?;
+    let safe = |value: &str| {
+        !value.is_empty()
+            && value.len() < 2048
+            && value
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b';' | b',' | b'"' | b'\\'))
+    };
+    ensure!(safe(cookie), "Cookie 格式无效");
+    let mut result = format!("MUSIC_U={cookie}");
+    if let Some(csrf) =
+        cookie_value(pasted, "__csrf").filter(|csrf| safe(csrf) && csrf.len() <= 128)
+    {
+        result.push_str(&format!("; __csrf={csrf}"));
+    }
+    Ok(result)
+}
+
+fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
+    cookie
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == name && !value.is_empty()).then_some(value))
+}
+
+pub fn token(bytes: usize) -> Result<String> {
+    let mut value = vec![0; bytes];
+    getrandom::fill(&mut value).map_err(|_| anyhow!("无法生成安全的随机值"))?;
+    Ok(hex::encode(value))
+}
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn weapi(data: &Value) -> Result<Vec<(&'static str, String)>> {
+    type AesCbc = cbc::Encryptor<aes::Aes128>;
+    let secret = token(8)?;
+    let iv = b"0102030405060708";
+    let first = AesCbc::new_from_slices(b"0CoJUm6Qyw8W8jud", iv)
+        .unwrap()
+        .encrypt_padded_vec::<Pkcs7>(&serde_json::to_vec(data)?);
+    let encoded = STANDARD.encode(first);
+    let second = AesCbc::new_from_slices(secret.as_bytes(), iv)
+        .unwrap()
+        .encrypt_padded_vec::<Pkcs7>(encoded.as_bytes());
+    let reversed: Vec<_> = secret.bytes().rev().collect();
+    static MODULUS: OnceLock<BigUint> = OnceLock::new();
+    let modulus = MODULUS.get_or_init(|| {
+        BigUint::parse_bytes(
+            concat!(
+                "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152",
+                "b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbd",
+                "a92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813c",
+                "fe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7"
+            )
+            .as_bytes(),
+            16,
+        )
+        .unwrap()
+    });
+    let encrypted = BigUint::from_bytes_be(&reversed).modpow(&BigUint::from(65_537u32), modulus);
+    Ok(vec![
+        ("params", STANDARD.encode(second)),
+        ("encSecKey", format!("{encrypted:0256x}")),
+    ])
+}
+
+fn eapi(path: &str, body: &Value) -> Result<Vec<(&'static str, String)>> {
+    type AesEcb = ecb::Encryptor<aes::Aes128>;
+    let body = serde_json::to_string(body)?;
+    let digest = Md5::digest(format!("nobody{path}use{body}md5forencrypt"));
+    let message = format!(
+        "{path}-36cd479b6b5-{body}-36cd479b6b5-{}",
+        hex::encode(digest)
+    );
+    let encrypted = AesEcb::new_from_slice(b"e82ckenh8dichen8")
+        .unwrap()
+        .encrypt_padded_vec::<Pkcs7>(message.as_bytes());
+    Ok(vec![("params", hex::encode_upper(encrypted))])
+}
+
+fn qr_image(text: &str) -> Result<Vec<u8>> {
+    let qr = qrcode::QrCode::new(text.as_bytes()).map_err(|_| anyhow!("无法生成二维码"))?;
+    let width = qr.width();
+    let scale = 5;
+    let side = (width + 8) * scale;
+    let mut pixels = vec![255u8; side * side];
+    for y in 0..width {
+        for x in 0..width {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let left = (x + 4) * scale;
+                let top = (y + 4) * scale;
+                for row in top..top + scale {
+                    pixels[row * side + left..row * side + left + scale].fill(0);
+                }
+            }
+        }
+    }
+    let mut image = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut image, side as u32, side as u32);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&pixels)?;
+    }
+    Ok(image)
+}
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn text(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn cover(value: &Value) -> Option<String> {
+    ["picUrl", "coverImgUrl", "coverUrl", "avatarUrl"]
+        .into_iter()
+        .find_map(|key| text(&value[key]))
+        .map(str::to_owned)
+}
+
+fn unwrapped_song(value: &Value) -> &Value {
+    for key in ["songInfo", "song", "songData"] {
+        if value[key].is_object() {
+            return &value[key];
+        }
+    }
+    value
+}
+
+fn song(song: &Value) -> Option<Media> {
+    let artists = song.get("ar").unwrap_or(&song["artists"]);
+    let album = song.get("al").unwrap_or(&song["album"]);
+    Some(Media {
+        id: number(&song["id"])?,
+        kind: MediaKind::Song,
+        title: text(&song["name"])?.to_owned(),
+        artist: rows(artists)
+            .iter()
+            .filter_map(|value| text(&value["name"]))
+            .collect::<Vec<_>>()
+            .join(" / "),
+        album: text(&album["name"]).unwrap_or_default().to_owned(),
+        duration_ms: number(&song["dt"])
+            .or_else(|| number(&song["duration"]))
+            .unwrap_or_default(),
+        cover: cover(album).or_else(|| cover(song)),
+    })
+}
+
+fn episode(value: &Value) -> Option<Media> {
+    let main = &value["mainSong"];
+    let radio = text(&value["radio"]["name"]).unwrap_or_default();
+    Some(Media {
+        id: number(&main["id"])?,
+        kind: MediaKind::Episode,
+        title: text(&value["name"])
+            .or_else(|| text(&main["name"]))?
+            .to_owned(),
+        artist: text(&value["dj"]["nickname"]).unwrap_or(radio).to_owned(),
+        album: radio.to_owned(),
+        duration_ms: number(&value["duration"])
+            .or_else(|| number(&main["duration"]))
+            .unwrap_or_default(),
+        cover: cover(value).or_else(|| cover(&value["radio"])),
+    })
+}
+
+fn parse_lyric(value: &str) -> Vec<Lyric> {
+    let offset: i64 = value
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("[offset:")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_default();
+    let mut lines = Vec::new();
+    for line in value.lines() {
+        let mut remaining = line.trim();
+        if remaining.starts_with('{') {
+            if let Some(line) = parse_credit(remaining) {
+                lines.push(line);
+            }
+            continue;
+        }
+        let mut times = Vec::new();
+        while let Some(tagged) = remaining.strip_prefix('[') {
+            let Some((tag, rest)) = tagged.split_once(']') else {
+                break;
+            };
+            let Some(time) = lyric_time(tag) else { break };
+            times.push(time.saturating_add_signed(offset));
+            remaining = rest;
+        }
+        if remaining.trim().is_empty() || (times.is_empty() && remaining.starts_with('[')) {
+            continue;
+        }
+        lines.extend(
+            if times.is_empty() {
+                vec![None]
+            } else {
+                times.into_iter().map(Some).collect()
+            }
+            .into_iter()
+            .map(|time_ms| Lyric {
+                time_ms,
+                text: remaining.trim().to_owned(),
+                translation: None,
+            }),
+        );
+    }
+    lines.sort_by_key(|line| line.time_ms);
+    lines
+}
+
+fn parse_credit(json: &str) -> Option<Lyric> {
+    let credit: Value = serde_json::from_str(json).ok()?;
+    let time_ms = number(&credit["t"])?;
+    let text: String = rows(&credit["c"])
+        .iter()
+        .filter_map(|part| part["tx"].as_str())
+        .collect();
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(Lyric {
+        time_ms: Some(time_ms),
+        text: text.trim().to_owned(),
+        translation: None,
+    })
+}
+
+fn lyric_time(value: &str) -> Option<u64> {
+    let (minutes, seconds) = value.split_once(':')?;
+    let (seconds, tail) = seconds.split_once(['.', ':']).unwrap_or((seconds, ""));
+    let minutes = minutes.parse::<u64>().ok()?;
+    let seconds = seconds.parse::<u64>().ok()?;
+    if seconds >= 60 || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let millis = tail
+        .bytes()
+        .chain([b'0'; 3])
+        .take(3)
+        .fold(0, |acc, digit| acc * 10 + u64::from(digit - b'0'));
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds * 1_000 + millis)
+}

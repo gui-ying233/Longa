@@ -1,0 +1,361 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, watch};
+
+pub mod artwork;
+pub mod netease;
+
+use crate::{
+    model::{Lyric, Media, Source},
+    network::Interrupted,
+    storage::Storage,
+};
+
+use self::netease::{Catalog, CatalogKind, Netease, SignInRequired};
+
+const FRESH: Duration = Duration::from_secs(75);
+const LYRIC_FRESH: Duration = Duration::from_secs(7 * 86_400);
+const BACKOFF: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+pub struct Library {
+    netease: Netease,
+    storage: Storage,
+    entries: Arc<Mutex<HashMap<Key, Entry>>>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Key(u64, Content);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum Content {
+    Songs(Source),
+    Catalog(CatalogKind, usize),
+    Lyrics(u64),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+enum Items {
+    Songs(Arc<Vec<Media>>),
+    Catalog(Arc<Catalog>),
+    Lyrics(Arc<Vec<Lyric>>),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Snapshot {
+    revision: u64,
+    items: Items,
+}
+
+pub struct LibraryView<T> {
+    pub data: Arc<T>,
+    pub revision: u64,
+    pub refreshing: bool,
+    pub error: Option<String>,
+}
+
+struct Entry {
+    snapshot: Option<Snapshot>,
+    next_refresh: Instant,
+    refreshing: bool,
+    error: Option<String>,
+    attempt: u64,
+    changed: watch::Sender<()>,
+}
+
+impl Library {
+    pub fn new(netease: Netease, storage: Storage) -> Self {
+        Self {
+            netease,
+            storage,
+            entries: Default::default(),
+        }
+    }
+
+    pub async fn songs(&self, source: &Source) -> Result<Arc<Vec<Media>>> {
+        Ok(self.tracks(source, false).await?.data)
+    }
+
+    pub async fn tracks(&self, source: &Source, refresh: bool) -> Result<LibraryView<Vec<Media>>> {
+        let key = Key(self.account()?, Content::Songs(source.clone()));
+        let (snapshot, refreshing, error) = self.read(key, refresh).await?;
+        let Items::Songs(data) = snapshot.items else {
+            unreachable!()
+        };
+        Ok(LibraryView {
+            data,
+            revision: snapshot.revision,
+            refreshing,
+            error,
+        })
+    }
+
+    pub async fn catalog(
+        &self,
+        kind: CatalogKind,
+        offset: usize,
+        refresh: bool,
+    ) -> Result<LibraryView<Catalog>> {
+        let key = Key(self.account()?, Content::Catalog(kind, offset));
+        let (snapshot, refreshing, error) = self.read(key, refresh).await?;
+        let Items::Catalog(data) = snapshot.items else {
+            unreachable!()
+        };
+        Ok(LibraryView {
+            data,
+            revision: snapshot.revision,
+            refreshing,
+            error,
+        })
+    }
+
+    pub async fn first_like(&self) -> Result<Option<Media>> {
+        let key = Key(self.account()?, Content::Songs(Source::Likes));
+        let snapshot = {
+            let mut entries = self.entries.lock().await;
+            let entry = self.entry(&mut entries, &key);
+            entry.snapshot.clone()
+        };
+        if let Some(Snapshot {
+            items: Items::Songs(items),
+            ..
+        }) = snapshot
+        {
+            return Ok(items.first().cloned());
+        }
+        self.netease.newest_like().await
+    }
+
+    pub async fn lyrics(&self, id: u64) -> Result<Arc<Vec<Lyric>>> {
+        let key = self.lyric_key(id);
+        let (snapshot, _, _) = self.read(key, false).await?;
+        let Items::Lyrics(lines) = snapshot.items else {
+            unreachable!()
+        };
+        Ok(lines)
+    }
+
+    pub async fn cached_lyrics(&self, id: u64) -> Option<Arc<Vec<Lyric>>> {
+        let key = self.lyric_key(id);
+        let mut entries = self.entries.lock().await;
+        match &self.entry(&mut entries, &key).snapshot.as_ref()?.items {
+            Items::Lyrics(lines) => Some(lines.clone()),
+            _ => None,
+        }
+    }
+
+    fn lyric_key(&self, id: u64) -> Key {
+        Key(self.account().unwrap_or_default(), Content::Lyrics(id))
+    }
+
+    fn owner(&self, content: &Content) -> Result<u64> {
+        match content {
+            Content::Lyrics(_) => Ok(self.account().unwrap_or_default()),
+            _ => self.account(),
+        }
+    }
+
+    fn account(&self) -> Result<u64> {
+        self.netease
+            .profile()
+            .map(|value| value.id)
+            .ok_or_else(|| SignInRequired.into())
+    }
+
+    fn entry<'a>(&self, entries: &'a mut HashMap<Key, Entry>, key: &Key) -> &'a mut Entry {
+        entries.entry(key.clone()).or_insert_with(|| Entry {
+            snapshot: self.storage.library_cache(&key.filename()).or_else(|| {
+                if key.1 != Content::Songs(Source::Likes) {
+                    return None;
+                }
+                let queue = self.storage.playback();
+                (queue.account_id == Some(key.0)
+                    && queue.source == Some(Source::Likes)
+                    && queue.items.len() > 1)
+                    .then(|| Snapshot {
+                        revision: timestamp(),
+                        items: Items::Songs(Arc::new(queue.items)),
+                    })
+            }),
+            next_refresh: Instant::now(),
+            refreshing: false,
+            error: None,
+            attempt: 0,
+            changed: watch::channel(()).0,
+        })
+    }
+
+    async fn read(&self, key: Key, mut force: bool) -> Result<(Snapshot, bool, Option<String>)> {
+        loop {
+            ensure!(self.owner(&key.1)? == key.0, "账号已切换，请重新打开曲库");
+            let mut entries = self.entries.lock().await;
+            let entry = self.entry(&mut entries, &key);
+            if !entry.refreshing && (force || Instant::now() >= entry.next_refresh) {
+                entry.refreshing = true;
+                entry.error = None;
+                entry.attempt = entry.attempt.wrapping_add(1);
+                let attempt = entry.attempt;
+                let library = self.clone();
+                let key = key.clone();
+                tokio::spawn(async move { library.refresh(key, attempt).await });
+            }
+            force = false;
+            if let Some(snapshot) = &entry.snapshot {
+                return Ok((snapshot.clone(), entry.refreshing, entry.error.clone()));
+            }
+            if let Some(error) = &entry.error {
+                return Err(anyhow!(error.clone()));
+            }
+            let mut changed = entry.changed.subscribe();
+            drop(entries);
+            changed.changed().await?;
+        }
+    }
+
+    async fn refresh(&self, key: Key, attempt: u64) {
+        let mut current = self.fetch(&key.1).await;
+        if current
+            .as_ref()
+            .is_err_and(|error| error.is::<Interrupted>())
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let same_attempt = self
+                .entries
+                .lock()
+                .await
+                .get(&key)
+                .is_some_and(|entry| entry.attempt == attempt);
+            if same_attempt && self.owner(&key.1).ok() == Some(key.0) {
+                current = self.fetch(&key.1).await;
+            }
+        }
+        let mut entries = self.entries.lock().await;
+        let Some(entry) = entries
+            .get_mut(&key)
+            .filter(|entry| entry.attempt == attempt)
+        else {
+            return;
+        };
+        entry.refreshing = false;
+        if self.owner(&key.1).ok() != Some(key.0) {
+            entry.next_refresh = Instant::now();
+        } else {
+            match current {
+                Ok(items) => {
+                    if entry
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|snapshot| snapshot.items != items)
+                    {
+                        let snapshot = Snapshot {
+                            revision: revision(entry),
+                            items,
+                        };
+                        entry.snapshot = Some(snapshot);
+                    }
+                    if let Some(snapshot) = &entry.snapshot
+                        && let Err(error) =
+                            self.storage.save_library_cache(&key.filename(), snapshot)
+                    {
+                        eprintln!("Longa: {error:#}");
+                    }
+                    entry.error = None;
+                    let fresh = if matches!(key.1, Content::Lyrics(_)) {
+                        LYRIC_FRESH
+                    } else {
+                        FRESH
+                    };
+                    entry.next_refresh = Instant::now() + fresh;
+                }
+                Err(error) => {
+                    entry.error = Some(error.to_string());
+                    entry.next_refresh = Instant::now() + BACKOFF;
+                }
+            }
+        }
+        entry.changed.send_replace(());
+    }
+
+    async fn fetch(&self, key: &Content) -> Result<Items> {
+        Ok(match key {
+            Content::Songs(source) => Items::Songs(Arc::new(self.netease.songs(source).await?)),
+            Content::Catalog(kind, offset) => {
+                Items::Catalog(Arc::new(self.netease.catalog(*kind, *offset).await?))
+            }
+            Content::Lyrics(id) => Items::Lyrics(Arc::new(self.netease.lyrics(*id).await?)),
+        })
+    }
+
+    pub async fn record_like(&self, media: &Media, liked: bool) {
+        let Ok(id) = self.account() else { return };
+        let key = Key(id, Content::Songs(Source::Likes));
+        let mut entries = self.entries.lock().await;
+        let entry = self.entry(&mut entries, &key);
+        entry.stale();
+        if let Some(Snapshot {
+            items: Items::Songs(items),
+            ..
+        }) = &entry.snapshot
+        {
+            let mut songs = items.as_ref().clone();
+            songs.retain(|track| track.id != media.id);
+            if liked {
+                songs.insert(0, media.clone());
+            }
+            let snapshot = Snapshot {
+                revision: revision(entry),
+                items: Items::Songs(Arc::new(songs)),
+            };
+            if let Err(error) = self.storage.save_library_cache(&key.filename(), &snapshot) {
+                eprintln!("Longa: {error:#}");
+            }
+            entry.snapshot = Some(snapshot);
+        }
+    }
+
+    pub async fn invalidate(&self) {
+        self.entries
+            .lock()
+            .await
+            .values_mut()
+            .for_each(Entry::stale);
+    }
+}
+
+impl Entry {
+    fn stale(&mut self) {
+        self.refreshing = false;
+        self.next_refresh = Instant::now();
+        self.error = None;
+        self.attempt = self.attempt.wrapping_add(1);
+        self.changed.send_replace(());
+    }
+}
+
+impl Key {
+    fn filename(&self) -> String {
+        let hash = Sha256::digest(format!("{:?}", self.1));
+        format!("{}-{}.json", self.0, hex::encode(hash))
+    }
+}
+
+fn revision(entry: &Entry) -> u64 {
+    let time = timestamp();
+    entry.snapshot.as_ref().map_or(time, |snapshot| {
+        time.max(snapshot.revision.saturating_add(1))
+    })
+}
+
+fn timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

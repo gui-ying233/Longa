@@ -1,0 +1,15 @@
+{
+  "name": "longa",
+  "private": true,
+  "packageManager": "pnpm@12.14.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@crabnebula/packager": "latest",
+    "typescript": "latest",
+    "vite": "latest"
+  }
+}

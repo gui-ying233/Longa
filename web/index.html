@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-Hans-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="hsl(0 0% 92%)" data-theme="light">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="hsl(0 0% 4%)" data-theme="dark">
+    <meta name="description" content="Longa 网易云音乐播放器">
+    <meta name="longa-ticket" content="__LONGA_TICKET__">
+    <link rel="icon" href="/longa-light.png" type="image/png">
+    <link rel="icon" href="/longa-dark.png" type="image/png" media="(prefers-color-scheme: dark)">
+    <link rel="apple-touch-icon" href="/longa-dark.png">
+    <title>Longa</title>
+  </head>
+  <body>
+    <div id="longa">
+      <header class="top"></header>
+      <main id="view" tabindex="-1"></main>
+      <footer class="transport" aria-label="播放控件"></footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
