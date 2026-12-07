@@ -4,7 +4,7 @@ export type ProxyMode = 'off' | 'system' | 'custom'
 export type Mode = 'order' | 'shuffle' | 'repeat_all' | 'repeat_one' | 'heart'
 export type Status = 'paused' | 'buffering' | 'recovering' | 'playing' | 'restarting'
 export type TrackKind = 'song' | 'episode'
-export type Source = 'likes' | 'daily' | 'fm' | 'podcast' | 'playlist' | 'album'
+export type Source = 'likes' | 'daily' | 'fm' | 'podcast' | 'playlist' | 'album' | 'artist'
 export type ShortcutAction = 'toggle' | 'previous' | 'next' | 'volume_up' | 'volume_down' | 'desktop_lyrics'
 export type ShortcutScope = 'global' | 'web'
 
@@ -19,6 +19,11 @@ export interface Shortcut {
 
 export type Shortcuts = Partial<Record<ShortcutAction, Shortcut>>
 
+export interface Artist {
+  id: string | null
+  name: string
+}
+
 export interface DesktopStatus {
   desktop_lyrics: boolean
   auto_start: 'off' | 'on' | 'requires_approval' | 'unavailable'
@@ -30,7 +35,9 @@ export interface Track {
   kind: TrackKind
   title: string
   artist: string
+  artists: Artist[]
   album: string
+  album_id: string | null
   duration_ms: number
   artwork: string | null
 }
@@ -39,6 +46,7 @@ export interface Collection {
   id: string
   title: string
   detail: string
+  artists: Artist[]
   artwork: string | null
 }
 
@@ -53,7 +61,7 @@ export interface Playback {
   muted: boolean
   liked: boolean
   error: string | null
-  source: Source | 'heart' | null
+  source: Source | 'heart' | 'search' | null
   profile: Profile | null
 }
 
@@ -69,6 +77,7 @@ export interface Settings {
   volume: number
   mode: Mode
   port: number
+  http_origins: string[]
   shortcuts: Shortcuts
   desktop_lyrics: boolean
   open_web_on_start: boolean
@@ -108,7 +117,8 @@ export interface ResultPage<T> {
 }
 
 export type PlayerCommand =
-  | { type: 'play'; source: Source; id?: string; track?: string }
+  | { type: 'play'; source: Source; id?: string; track?: string; through?: number }
+  | { type: 'play_search'; tracks: string[]; track: string }
   | { type: 'toggle' | 'next' | 'previous' | 'cycle_mode' | 'retry_feed' | 'toggle_mute' }
   | { type: 'seek'; position_ms: number }
   | { type: 'volume'; value: number }
@@ -121,19 +131,29 @@ export class ApiError extends Error {
 }
 
 let token: string | null = null
+const sessionKey = 'longa-session'
 
 export async function pair(): Promise<boolean> {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="longa-ticket"]')
   const ticket = meta?.content
   meta?.remove()
   if (!ticket || !/^[a-f0-9]{64}$/.test(ticket)) return false
+  try {
+    const previous = sessionStorage.getItem(sessionKey)
+    if (previous && /^[a-f0-9]{64}$/.test(previous)) token = previous
+  } catch {
+    // A tab with storage disabled can still open a session.
+  }
   const response = await request('/session', { ticket })
   const session = await response.json() as { token: string }
   token = session.token
+  try { sessionStorage.setItem(sessionKey, token) } catch { /* Use the in-memory session. */ }
   return true
 }
 
-async function request(path: string, data?: object, signal?: AbortSignal): Promise<Response> {
+async function request(
+  path: string, data?: object, signal?: AbortSignal, cache: RequestCache = 'no-store',
+): Promise<Response> {
   const headers = new Headers()
   if (token) headers.set('Authorization', 'Bearer ' + token)
   if (data) headers.set('Content-Type', 'application/json')
@@ -142,7 +162,7 @@ async function request(path: string, data?: object, signal?: AbortSignal): Promi
     body: data ? JSON.stringify(data) : undefined,
     headers,
     signal,
-    cache: 'no-store',
+    cache,
     credentials: 'omit',
   })
   if (!response.ok) {
@@ -169,7 +189,12 @@ export async function file(path: string, signal?: AbortSignal): Promise<Blob> {
   return (await request(path, undefined, signal)).blob()
 }
 
+export async function artworkFile(id: string): Promise<Blob> {
+  return (await request('/artwork/' + encodeURIComponent(id), undefined, undefined, 'default')).blob()
+}
+
 export function moveToPort(port: number): boolean {
+  if (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') return false
   if (!Number.isInteger(port) || port < 1 || port > 65535 || port === Number(location.port || 80)) return false
   const address = new URL(location.href)
   address.hostname = '127.0.0.1'
@@ -183,7 +208,8 @@ export async function watchPlayback(
   onDesktopLyrics: (enabled: boolean) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  const response = await request('/events?tab=1', undefined, signal)
+  const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost'
+  const response = await request(local ? '/events?tab=1' : '/events', undefined, signal)
   if (!response.body) throw new Error('无法读取播放状态')
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''

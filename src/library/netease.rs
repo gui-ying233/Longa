@@ -9,6 +9,7 @@ use cbc::cipher::{BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
+use rand::seq::IndexedRandom;
 use reqwest::header::{COOKIE, HeaderMap, REFERER, SET_COOKIE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
-    model::{Collection, Lyric, Media, MediaKind, Preview, Quality, Source},
+    model::{Artist, Collection, Lyric, Media, MediaKind, Preview, Quality, Source},
     network::{Interrupted, Transport, retryable_status},
     storage::credentials,
 };
@@ -89,8 +90,8 @@ impl Protocol {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Catalog {
-    pub items: Vec<Collection>,
+pub struct Catalog<T = Collection> {
+    pub items: Vec<T>,
     pub more: bool,
 }
 
@@ -99,6 +100,26 @@ pub enum CatalogKind {
     Podcasts,
     Playlists,
     Albums,
+    ArtistAlbums(u64),
+}
+
+pub const SEARCH_LIMIT: usize = 30;
+pub const MAX_SEARCH_RESULTS: usize = 300;
+pub const ARTIST_TRACKS_LIMIT: usize = 75;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchKind {
+    #[default]
+    Songs,
+    Albums,
+    Playlists,
+    Artists,
+}
+
+pub enum SearchItems {
+    Songs(Vec<Media>),
+    Collections(Vec<Collection>),
 }
 
 pub struct StreamLocation {
@@ -333,6 +354,10 @@ impl Netease {
 
     pub async fn liked_ids(&self) -> Result<Vec<u64>> {
         let user = self.account()?;
+        self.liked_ids_for(&user).await
+    }
+
+    async fn liked_ids_for(&self, user: &Session) -> Result<Vec<u64>> {
         let body = self
             .call(
                 Protocol::APP,
@@ -395,11 +420,21 @@ impl Netease {
     }
 
     pub async fn songs(&self, source: &Source) -> Result<Vec<Media>> {
-        let user = self.account()?;
-        let cookie = Some(user.cookie.as_str());
+        let user = self.session();
+        let cookie = user.as_ref().map(|user| user.cookie.as_str());
+        if user.is_none()
+            && !matches!(
+                source,
+                Source::Playlist(_) | Source::Album(_) | Source::Artist(_)
+            )
+        {
+            return Err(SignInRequired.into());
+        }
         let tracks = match source {
             Source::Likes => {
-                let pid = self.likes_playlist(&user).await?;
+                let pid = self
+                    .likes_playlist(user.as_ref().ok_or(SignInRequired)?)
+                    .await?;
                 return self
                     .details(self.playlist_refs(pid, cookie, true).await?, cookie)
                     .await;
@@ -460,18 +495,85 @@ impl Netease {
                 }
                 episodes.into_iter().flatten().collect()
             }
-            Source::Heart => bail!("请用心动模式按钮获取推荐"),
+            Source::Artist(_) | Source::Search | Source::Heart => {
+                bail!("这个播放列表由当前队列提供")
+            }
         };
         Ok(tracks)
     }
 
-    pub async fn heart(&self, seed: Option<u64>) -> Result<Vec<Media>> {
+    pub async fn search(
+        &self,
+        query: &str,
+        kind: SearchKind,
+        offset: usize,
+    ) -> Result<(SearchItems, Option<usize>)> {
+        let (kind_code, field, count) = match kind {
+            SearchKind::Songs => (1, "songs", "songCount"),
+            SearchKind::Albums => (10, "albums", "albumCount"),
+            SearchKind::Playlists => (1000, "playlists", "playlistCount"),
+            SearchKind::Artists => (100, "artists", "artistCount"),
+        };
+        let user = self.session();
+        let body = self
+            .call(
+                Protocol::APP,
+                "/api/cloudsearch/pc",
+                json!({"s": query, "type": kind_code, "limit": SEARCH_LIMIT, "offset": offset, "total": true}),
+                user.as_ref().map(|user| user.cookie.as_str()),
+            )
+            .await?;
+        let result = &body["result"];
+        let batch = rows(&result[field]);
+        let next = offset + SEARCH_LIMIT;
+        let has_more = !batch.is_empty()
+            && next < MAX_SEARCH_RESULTS
+            && number(&result[count])
+                .map_or(batch.len() >= SEARCH_LIMIT, |total| total > next as u64);
+        let items = match kind {
+            SearchKind::Songs => SearchItems::Songs(batch.iter().filter_map(song).collect()),
+            SearchKind::Albums | SearchKind::Playlists | SearchKind::Artists => {
+                SearchItems::Collections(batch.iter().filter_map(search_collection).collect())
+            }
+        };
+        Ok((items, has_more.then_some(next)))
+    }
+
+    pub async fn song_details(&self, ids: Vec<u64>) -> Result<Vec<Media>> {
+        let user = self.session();
+        self.details(ids, user.as_ref().map(|user| user.cookie.as_str()))
+            .await
+    }
+
+    pub async fn artist_tracks(&self, id: u64, offset: usize) -> Result<Catalog<Media>> {
+        let user = self.session();
+        let body = self
+            .call(
+                Protocol::APP,
+                "/api/v1/artist/songs",
+                json!({"id": id, "private_cloud": "false", "work_type": 1,
+                "order": "hot", "limit": ARTIST_TRACKS_LIMIT, "offset": offset}),
+                user.as_ref().map(|user| user.cookie.as_str()),
+            )
+            .await?;
+        let batch = rows(&body["songs"]);
+        Ok(Catalog {
+            items: batch.iter().filter_map(song).collect(),
+            more: !batch.is_empty() && has_more(&body),
+        })
+    }
+
+    pub async fn heart(&self, previous_seed: Option<u64>) -> Result<(u64, Vec<Media>)> {
         let user = self.account()?;
-        let pid = self.likes_playlist(&user).await?;
-        let likes = self.playlist_refs(pid, Some(&user.cookie), true).await?;
-        let seed = seed
-            .filter(|seed| likes.contains(seed))
-            .or(likes.first().copied())
+        let (pid, mut likes) =
+            tokio::try_join!(self.likes_playlist(&user), self.liked_ids_for(&user))?;
+        if likes.len() > 1
+            && let Some(previous) = previous_seed
+        {
+            likes.retain(|id| *id != previous);
+        }
+        let seed = *likes
+            .choose(&mut rand::rng())
             .context("先喜欢一首歌，再开启心动模式")?;
         let body = self.call(Protocol::APP, "/api/playmode/intelligence/list",
             json!({"songId": seed, "playlistId": pid, "startMusicId": seed, "type": "fromPlayOne", "count": 1}),
@@ -481,7 +583,7 @@ impl Netease {
             .filter_map(|value| song(unwrapped_song(value)))
             .collect();
         ensure!(!items.is_empty(), "暂时没有心动推荐");
-        Ok(items)
+        Ok((seed, items))
     }
 
     async fn playlist_refs(
@@ -549,8 +651,11 @@ impl Netease {
     }
 
     pub async fn catalog(&self, kind: CatalogKind, offset: usize) -> Result<Catalog> {
-        let user = self.account()?;
-        let cookie = Some(user.cookie.as_str());
+        let user = self.session();
+        let cookie = user.as_ref().map(|user| user.cookie.as_str());
+        if user.is_none() && !matches!(kind, CatalogKind::ArtistAlbums(_)) {
+            return Err(SignInRequired.into());
+        }
         let (body, field) = match kind {
             CatalogKind::Podcasts => (
                 self.call(
@@ -572,7 +677,21 @@ impl Netease {
                 .await?,
                 "data",
             ),
-            CatalogKind::Playlists => (self.user_playlists(&user, offset).await?, "playlist"),
+            CatalogKind::Playlists => (
+                self.user_playlists(user.as_ref().ok_or(SignInRequired)?, offset)
+                    .await?,
+                "playlist",
+            ),
+            CatalogKind::ArtistAlbums(id) => (
+                self.call(
+                    Protocol::Web,
+                    &format!("/api/artist/albums/{id}"),
+                    json!({"limit": 30, "offset": offset, "total": true}),
+                    cookie,
+                )
+                .await?,
+                "hotAlbums",
+            ),
         };
         let items = rows(&body[field])
             .iter()
@@ -580,7 +699,7 @@ impl Netease {
                 !matches!(kind, CatalogKind::Playlists)
                     || item["subscribed"].as_bool().unwrap_or(false)
                     || number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
-                        != Some(user.profile.id)
+                        != user.as_ref().map(|user| user.profile.id)
             })
             .filter_map(|value| {
                 let credit = text(&value["creator"]["nickname"])
@@ -591,16 +710,14 @@ impl Netease {
                     id: number(&value["id"])?,
                     title: text(&value["name"])?.to_owned(),
                     detail: credit.to_owned(),
+                    artists: artist_credits(value),
                     cover: cover(value),
                 })
             })
             .collect();
         Ok(Catalog {
             items,
-            more: body["more"]
-                .as_bool()
-                .or_else(|| body["hasMore"].as_bool())
-                .unwrap_or(false),
+            more: has_more(&body),
         })
     }
 
@@ -908,10 +1025,39 @@ fn text(value: &Value) -> Option<&str> {
 }
 
 fn cover(value: &Value) -> Option<String> {
-    ["picUrl", "coverImgUrl", "coverUrl", "avatarUrl"]
-        .into_iter()
-        .find_map(|key| text(&value[key]))
-        .map(str::to_owned)
+    [
+        "picUrl",
+        "coverImgUrl",
+        "coverUrl",
+        "avatarUrl",
+        "img1v1Url",
+    ]
+    .into_iter()
+    .find_map(|key| text(&value[key]))
+    .map(str::to_owned)
+}
+
+fn has_more(value: &Value) -> bool {
+    value["more"]
+        .as_bool()
+        .or_else(|| value["hasMore"].as_bool())
+        .unwrap_or(false)
+}
+
+fn artist(value: &Value) -> Option<Artist> {
+    Some(Artist {
+        id: number(&value["id"]).filter(|id| *id > 0),
+        name: text(&value["name"])?.to_owned(),
+    })
+}
+
+fn artist_credits(value: &Value) -> Vec<Artist> {
+    let artists = value.get("ar").unwrap_or(&value["artists"]);
+    let mut credits: Vec<_> = rows(artists).iter().filter_map(artist).collect();
+    if credits.is_empty() {
+        credits.extend(artist(&value["artist"]));
+    }
+    credits
 }
 
 fn unwrapped_song(value: &Value) -> &Value {
@@ -924,22 +1070,37 @@ fn unwrapped_song(value: &Value) -> &Value {
 }
 
 fn song(song: &Value) -> Option<Media> {
-    let artists = song.get("ar").unwrap_or(&song["artists"]);
+    let artists = artist_credits(song);
     let album = song.get("al").unwrap_or(&song["album"]);
     Some(Media {
         id: number(&song["id"])?,
         kind: MediaKind::Song,
         title: text(&song["name"])?.to_owned(),
-        artist: rows(artists)
+        artist: artists
             .iter()
-            .filter_map(|value| text(&value["name"]))
+            .map(|artist| artist.name.as_str())
             .collect::<Vec<_>>()
             .join(" / "),
+        artists,
         album: text(&album["name"]).unwrap_or_default().to_owned(),
+        album_id: number(&album["id"]).filter(|id| *id > 0),
         duration_ms: number(&song["dt"])
             .or_else(|| number(&song["duration"]))
             .unwrap_or_default(),
         cover: cover(album).or_else(|| cover(song)),
+    })
+}
+
+fn search_collection(value: &Value) -> Option<Collection> {
+    let detail = text(&value["artist"]["name"])
+        .or_else(|| text(&value["creator"]["nickname"]))
+        .unwrap_or_default();
+    Some(Collection {
+        id: number(&value["id"])?,
+        title: text(&value["name"])?.to_owned(),
+        detail: detail.to_owned(),
+        artists: artist_credits(value),
+        cover: cover(value),
     })
 }
 
@@ -953,7 +1114,9 @@ fn episode(value: &Value) -> Option<Media> {
             .or_else(|| text(&main["name"]))?
             .to_owned(),
         artist: text(&value["dj"]["nickname"]).unwrap_or(radio).to_owned(),
+        artists: Vec::new(),
         album: radio.to_owned(),
+        album_id: None,
         duration_ms: number(&value["duration"])
             .or_else(|| number(&main["duration"]))
             .unwrap_or_default(),

@@ -13,7 +13,7 @@ pub mod artwork;
 pub mod netease;
 
 use crate::{
-    model::{Lyric, Media, Source},
+    model::{Lyric, Media, MediaKind, Source},
     network::Interrupted,
     storage::Storage,
 };
@@ -26,6 +26,7 @@ const BACKOFF: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct Library {
+    pub artwork: artwork::Artwork,
     netease: Netease,
     storage: Storage,
     entries: Arc<Mutex<HashMap<Key, Entry>>>,
@@ -38,6 +39,7 @@ struct Key(u64, Content);
 enum Content {
     Songs(Source),
     Catalog(CatalogKind, usize),
+    ArtistTracks(u64, usize),
     Lyrics(u64),
 }
 
@@ -46,6 +48,7 @@ enum Items {
     Songs(Arc<Vec<Media>>),
     Catalog(Arc<Catalog>),
     Lyrics(Arc<Vec<Lyric>>),
+    ArtistTracks(Arc<Catalog<Media>>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ struct Entry {
 impl Library {
     pub fn new(netease: Netease, storage: Storage) -> Self {
         Self {
+            artwork: artwork::Artwork::new(storage.artwork_cache_dir()),
             netease,
             storage,
             entries: Default::default(),
@@ -84,7 +88,8 @@ impl Library {
     }
 
     pub async fn tracks(&self, source: &Source, refresh: bool) -> Result<LibraryView<Vec<Media>>> {
-        let key = Key(self.account()?, Content::Songs(source.clone()));
+        let content = Content::Songs(source.clone());
+        let key = Key(self.owner(&content)?, content);
         let (snapshot, refreshing, error) = self.read(key, refresh).await?;
         let Items::Songs(data) = snapshot.items else {
             unreachable!()
@@ -106,6 +111,26 @@ impl Library {
         let key = Key(self.account()?, Content::Catalog(kind, offset));
         let (snapshot, refreshing, error) = self.read(key, refresh).await?;
         let Items::Catalog(data) = snapshot.items else {
+            unreachable!()
+        };
+        Ok(LibraryView {
+            data,
+            revision: snapshot.revision,
+            refreshing,
+            error,
+        })
+    }
+
+    pub async fn artist_tracks(
+        &self,
+        id: u64,
+        offset: usize,
+        refresh: bool,
+    ) -> Result<LibraryView<Catalog<Media>>> {
+        let content = Content::ArtistTracks(id, offset);
+        let key = Key(self.owner(&content)?, content);
+        let (snapshot, refreshing, error) = self.read(key, refresh).await?;
+        let Items::ArtistTracks(data) = snapshot.items else {
             unreachable!()
         };
         Ok(LibraryView {
@@ -151,13 +176,32 @@ impl Library {
         }
     }
 
+    pub async fn prefetch_details(&self, track: &Media) {
+        let artwork = async {
+            if let Some(id) = self.artwork.identify(track.cover.as_deref()) {
+                let _ = self.artwork.get(&id, &self.netease.transport).await;
+            }
+        };
+        let lyrics = async {
+            if track.kind == MediaKind::Song {
+                let _ = self.lyrics(track.id).await;
+            }
+        };
+        tokio::join!(artwork, lyrics);
+    }
+
     fn lyric_key(&self, id: u64) -> Key {
         Key(self.account().unwrap_or_default(), Content::Lyrics(id))
     }
 
     fn owner(&self, content: &Content) -> Result<u64> {
         match content {
-            Content::Lyrics(_) => Ok(self.account().unwrap_or_default()),
+            Content::Lyrics(_)
+            | Content::ArtistTracks(..)
+            | Content::Songs(Source::Album(_) | Source::Playlist(_))
+            | Content::Catalog(CatalogKind::ArtistAlbums(_), _) => {
+                Ok(self.account().unwrap_or_default())
+            }
             _ => self.account(),
         }
     }
@@ -290,6 +334,9 @@ impl Library {
                 Items::Catalog(Arc::new(self.netease.catalog(*kind, *offset).await?))
             }
             Content::Lyrics(id) => Items::Lyrics(Arc::new(self.netease.lyrics(*id).await?)),
+            Content::ArtistTracks(id, offset) => {
+                Items::ArtistTracks(Arc::new(self.netease.artist_tracks(*id, *offset).await?))
+            }
         })
     }
 

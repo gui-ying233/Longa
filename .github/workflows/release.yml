@@ -3,6 +3,10 @@ name: Release Longa
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: Create a GitHub release after building both installers
+        type: boolean
+        default: true
       draft:
         description: Save the release as a draft
         type: boolean
@@ -47,13 +51,23 @@ jobs:
         run: |
           pnpm check
           pnpm build
-      - name: Build Rust
+      - name: Set up Rust
         env:
           TARGETS: ${{ matrix.targets }}
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           read -r -a targets <<< "$TARGETS"
           rustup target add --toolchain stable "${targets[@]}"
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.targets }}
+          cache-bin: false
+      - name: Build Rust
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          read -r -a targets <<< "$TARGETS"
           for target in "${targets[@]}"; do
             cargo +stable build --release --locked --target "$target"
           done
@@ -130,6 +144,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: inputs.publish
     needs: package
     runs-on: ubuntu-latest
     permissions:
@@ -165,7 +180,8 @@ jobs:
           flags=(--target "$GITHUB_SHA" --title "Longa $version" --generate-notes --notes-file "$RUNNER_TEMP/longa-release-notes.txt")
           if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
           if [[ "${version%%+*}" == *-* ]]; then flags+=(--prerelease); fi
-          if existing="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha 2> "$RUNNER_TEMP/longa-tag-error")"; then
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2> "$RUNNER_TEMP/longa-tag-error"; then
+            existing="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)"
             if [[ "$existing" != "$GITHUB_SHA" ]]; then
               echo "$tag already points to a different commit" >&2
               exit 1

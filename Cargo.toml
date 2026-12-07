@@ -1,6 +1,6 @@
 [package]
 name = "longa"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -28,6 +28,7 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+sha1 = "0.11"
 sha2 = "0.11"
 stream-download = { version = "0.25", default-features = false, features = ["temp-storage"] }
 symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
@@ -35,7 +36,7 @@ tao = "0.38"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 tray-icon = "0.28"
 url = "2"
 

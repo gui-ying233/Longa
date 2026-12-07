@@ -1,7 +1,7 @@
 import './style.css'
 import {
   api, ApiError, pair, watchPlayback,
-  type Bootstrap, type Collection, type Mode, type Playback,
+  type Artist, type Bootstrap, type Collection, type Mode, type Playback,
   type PlayerCommand, type Profile, type ResultPage, type Settings, type Source, type Track,
 } from './api'
 import { accountPage, settingsPage } from './settings'
@@ -39,13 +39,14 @@ seekRow.append(elapsed, seek, duration)
 
 const controls = el('div', 'controls')
 const now = el('div', 'now')
-const identity = link('/', '', 'identity')
+const identity = el('div', 'identity')
 const albumThumb = el('span', 'thumb')
 const identityText = el('span', 'identity-text')
-const nowTitle = el('span', 'now-title', '未选择曲目')
+const nowTitle = link('/', '未选择曲目', 'now-title')
 const nowArtist = el('span', 'now-artist')
 identityText.append(nowTitle, nowArtist)
 identity.append(albumThumb, identityText)
+albumThumb.addEventListener('click', () => navigate('/'))
 const heart = iconButton('heart', '喜欢', 'like')
 now.append(identity, heart)
 
@@ -75,6 +76,7 @@ let settings: Settings
 let version = ''
 let paired = false
 let route = location.pathname
+let address = location.pathname + location.search
 let lastMusic = '/'
 let beforeLibrary = '/'
 let scope = new AbortController()
@@ -82,6 +84,7 @@ let subscription = new AbortController()
 let transition: ViewTransition | undefined
 let navigation = 0
 let renderedTrack: string | undefined
+let renderedFooter: string | undefined
 let prefetchedTrack: string | undefined
 let displayedMode: Mode | undefined
 let displayedPlay: boolean | undefined
@@ -132,9 +135,15 @@ function update(state: Playback): void {
   const enabled = paired && !!track
   const playing = state.status !== 'paused'
   nowTitle.textContent = track?.title || '未选择曲目'
-  nowArtist.textContent = [state.preview && '试听', track?.artist].filter(Boolean).join(' · ')
+  const footerCredit = creditKey(track) + ':' + Boolean(state.preview)
+  if (footerCredit !== renderedFooter) {
+    nowArtist.replaceChildren()
+    if (state.preview) nowArtist.append('试听', track?.artist ? ' · ' : '')
+    if (track) nowArtist.append(...trackCredits(track, false))
+    renderedFooter = footerCredit
+  }
   cover(albumThumb, track?.artwork || null)
-  identity.setAttribute('aria-label', track ? '正在播放，' + track.title : '正在播放')
+  nowTitle.setAttribute('aria-label', track ? '正在播放，' + track.title : '正在播放')
   heart.classList.toggle('liked', state.liked)
   heart.setAttribute('aria-label', state.liked ? '取消喜欢' : '喜欢')
   heart.setAttribute('aria-pressed', String(state.liked))
@@ -166,7 +175,7 @@ function update(state: Playback): void {
     const text = modes[state.mode]
     mode.title = text
     mode.setAttribute('aria-label', '播放模式，' + text + '，按下切换')
-    changeIcon(mode, state.mode, displayedMode !== undefined)
+    changeIcon(mode, state.mode === 'heart' ? 'heartbeat' : state.mode, displayedMode !== undefined)
     displayedMode = state.mode
   }
   toggle.setAttribute('aria-label', (playing ? '暂停' : '播放') + (state.preview ? '试听' : ''))
@@ -175,7 +184,7 @@ function update(state: Playback): void {
     displayedPlay = playing
   }
   markStatus()
-  if (paired && route === '/' && (renderedTrack !== trackKey(track) || (!track && wasLoggedIn !== state.profile?.id))) {
+  if (paired && route === '/' && (renderedTrack !== creditKey(track) || (!track && wasLoggedIn !== state.profile?.id))) {
     render()
   } else {
     currentPlaybackView?.(state)
@@ -185,6 +194,36 @@ function update(state: Playback): void {
 
 function trackKey(track: Track | null): string {
   return track ? track.kind + ':' + track.id : ''
+}
+
+function creditKey(track: Track | null): string {
+  return track ? JSON.stringify([track.id, track.kind, track.artists, track.artist, track.album_id, track.album]) : ''
+}
+
+function detailLink(href: string, title: string): HTMLAnchorElement {
+  const anchor = link(href, title)
+  anchor.dataset.detail = title
+  return anchor
+}
+
+function artistCredits(artists: Artist[], fallback: string): (string | HTMLElement)[] {
+  const credits = artists.length ? artists : fallback.split(' / ').filter(Boolean).map(name => ({ id: null, name }))
+  return credits.flatMap(({ id, name }, index) => {
+    const anchor = id ? detailLink('/artists/' + id, name) : link(searchAddress(name, 'artists'), name)
+    return index ? [' / ', anchor] : [anchor]
+  })
+}
+
+function trackCredits(track: Track, withAlbum: boolean): (string | HTMLElement)[] {
+  if (track.kind !== 'song') return track.artist ? [track.artist] : []
+  const credits = artistCredits(track.artists, track.artist)
+  if (withAlbum && track.album) {
+    if (credits.length) credits.push(' · ')
+    credits.push(track.album_id
+      ? detailLink('/collection/album/' + track.album_id, track.album)
+      : link(searchAddress(track.album, 'albums'), track.album))
+  }
+  return credits
 }
 
 async function control(command: PlayerCommand, errorTarget?: HTMLElement): Promise<boolean> {
@@ -268,6 +307,7 @@ async function sendVolume(): Promise<void> {
 
 const views = [
   ['/', '正在播放'],
+  ['/search', '搜索'],
   ['/likes', '我喜欢的音乐'],
   ['/daily', '每日推荐'],
   ['/fm', '私人漫游'],
@@ -276,19 +316,28 @@ const views = [
 ] as const
 const titles = new Map<string, string>(views)
 
-function navigate(path: string, kind: 'push' | 'back' = 'push', detail?: string): void {
-  if (!paired || (kind === 'push' && route === path)) return
+function navigate(href: string, kind: 'push' | 'back' = 'push', detail?: string): void {
+  const target = new URL(href, location.origin)
+  const path = target.pathname
+  const nextAddress = path + target.search
+  if (!paired || (kind === 'push' && address === nextAddress)) return
   const serial = ++navigation
   transition?.skipTransition()
   const commit = () => {
     if (serial !== navigation) return
-    if (kind === 'push') history.pushState(detail ? { detail } : null, '', path)
-    if (path === '/library' && !route.startsWith('/settings') && route !== '/account') beforeLibrary = route
+    if (kind === 'push') {
+      const state = detail ? { detail, fromSearch: route === '/search' ? address : history.state?.fromSearch } : null
+      history.pushState(state, '', nextAddress)
+    }
+    if (path === '/library' && !route.startsWith('/settings') && route !== '/account') beforeLibrary = address
     route = path
+    address = nextAddress
     render()
   }
   const focus = () => {
-    if (serial === navigation) main.querySelector('h1')?.focus({ preventScroll: true })
+    if (serial !== navigation) return
+    const target = main.querySelector<HTMLElement>('[data-initial-focus]') ?? main.querySelector('h1')
+    target?.focus({ preventScroll: true })
   }
   if (motion.matches || !document.startViewTransition || document.visibilityState !== 'visible') {
     document.documentElement.style.removeProperty('--transition-clip')
@@ -314,9 +363,9 @@ document.addEventListener('click', event => {
   if (!anchor || anchor.download || anchor.target || anchor.origin !== location.origin) return
   event.preventDefault()
   if (!paired) return
-  navigate(anchor.pathname, 'push', anchor.dataset.detail)
+  navigate(anchor.pathname + anchor.search, 'push', anchor.dataset.detail)
 })
-window.addEventListener('popstate', () => navigate(location.pathname, 'back'))
+window.addEventListener('popstate', () => navigate(location.pathname + location.search, 'back'))
 window.addEventListener('pagehide', () => subscription.abort())
 window.addEventListener('pageshow', event => { if (event.persisted && paired) listen() })
 window.addEventListener('keydown', event => {
@@ -333,7 +382,7 @@ window.addEventListener('keydown', event => {
 function navState(): void {
   const chosen = headerTitle(route)
   const secondary = route === '/settings' || route.startsWith('/settings/') || route === '/account'
-  if (!secondary && route !== '/library') lastMusic = route
+  if (!secondary && route !== '/library') lastMusic = address
   label.textContent = chosen || headerTitle(lastMusic) || '曲库'
   switchView.href = route === '/library' ? beforeLibrary : '/library'
   switchView.setAttribute('aria-label', route === '/library' ? '返回音乐' : '选择曲库视图')
@@ -344,8 +393,10 @@ function navState(): void {
 
 function headerTitle(path: string): string | undefined {
   if (path.startsWith('/podcasts/')) return '我的播客'
-  if (path.startsWith('/collection/')) return '我的收藏'
-  return titles.get(path)
+  if (path.startsWith('/collection/album/')) return '专辑'
+  if (path.startsWith('/collection/playlist/')) return '歌单'
+  if (path.startsWith('/artists/')) return '歌手'
+  return titles.get(path.split('?')[0]!)
 }
 
 function render(): void {
@@ -361,10 +412,12 @@ function render(): void {
     content = page('Longa')
     content.append(el('p', 'muted', '请刷新页面以连接 Longa。'))
   } else if (route === '/') {
-    renderedTrack = trackKey(playback.track)
+    renderedTrack = creditKey(playback.track)
     content = playingPage(playback.track, scope.signal)
   } else if (route === '/library') {
     content = libraryIndex()
+  } else if (route === '/search') {
+    content = searchPage(scope.signal)
   } else if (route === '/settings' || route.startsWith('/settings/')) {
     content = settingsPage({
       settings, version, profile: playback.profile, signal: scope.signal,
@@ -432,13 +485,7 @@ function playingPage(track: Track | null, signal: AbortSignal): HTMLElement {
   head.append(title)
   if (track.artist || track.album) {
     const meta = el('p', 'meta')
-    if (track.artist) meta.append(el('span', '', track.artist))
-    if (track.artist && track.album && track.artist !== track.album) {
-      const dot = el('span', '', '·')
-      dot.setAttribute('aria-hidden', 'true')
-      meta.append(dot)
-    }
-    if (track.album && track.album !== track.artist) meta.append(el('span', '', track.album))
+    meta.append(...trackCredits(track, true))
     head.append(meta)
   }
   const art = el('figure', 'cover')
@@ -477,7 +524,27 @@ function fmPage(): HTMLElement {
 
 function musicPage(path: string, signal: AbortSignal): HTMLElement {
   const detail = typeof history.state?.detail === 'string' ? history.state.detail : undefined
+  const fromSearch = typeof history.state?.fromSearch === 'string' && history.state.fromSearch.startsWith('/search?')
+    ? { href: history.state.fromSearch as string, text: '搜索' } : undefined
   const parts = path.split('/').slice(1)
+  const artist = parts[0] === 'artists' && parts[1] && /^[0-9]+$/.test(parts[1]) ? parts[1] : undefined
+  if (artist && (parts.length === 2 || (parts.length === 3 && parts[2] === 'albums'))) {
+    const title = detail || '歌手'
+    const albums = parts[2] === 'albums'
+    const pane = albums
+      ? catalog(title, 'artist_albums', signal, artist, fromSearch)
+      : songList(title, 'artist', artist, signal, fromSearch)
+    const nav = el('nav', 'catalog-nav')
+    nav.setAttribute('aria-label', '歌手作品')
+    const songs = link('/artists/' + artist, '曲目')
+    const records = link('/artists/' + artist + '/albums', '专辑')
+    songs.dataset.detail = records.dataset.detail = title
+    const selected = albums ? records : songs
+    selected.setAttribute('aria-current', 'page')
+    nav.append(songs, records)
+    pane.querySelector('h1')?.after(nav)
+    return pane
+  }
   const id = parts.at(-1)
   switch (path) {
     case '/likes': return songList('我喜欢的音乐', 'likes', undefined, signal)
@@ -487,7 +554,7 @@ function musicPage(path: string, signal: AbortSignal): HTMLElement {
     case '/collection/albums':
       return catalog('我的收藏', path === '/collection' ? 'playlists' : 'albums', signal)
   }
-  const back = { href: '/collection', text: '我的收藏' }
+  const back = fromSearch ?? { href: '/collection', text: '我的收藏' }
   if (id && /^[0-9]+$/.test(id)) {
     if (parts[0] === 'podcasts' && parts.length === 2) {
       return songList(detail || '播客节目', 'podcast', id, signal, { href: '/podcasts', text: '我的播客' })
@@ -495,13 +562,161 @@ function musicPage(path: string, signal: AbortSignal): HTMLElement {
     if (parts[0] === 'collection' && parts.length === 3) {
       if (parts[1] === 'playlist') return songList(detail || '歌单', 'playlist', id, signal, back)
       if (parts[1] === 'album') {
-        return songList(detail || '专辑', 'album', id, signal, { href: '/collection/albums', text: '我的收藏' })
+        return songList(detail || '专辑', 'album', id, signal,
+          fromSearch ?? { href: '/collection/albums', text: '我的收藏' })
       }
     }
   }
   const pane = page('找不到这个视图')
   pane.append(link('/library', '打开曲库'))
   return pane
+}
+
+const searchKinds = [['songs', '曲目'], ['artists', '歌手'], ['albums', '专辑'], ['playlists', '歌单']] as const
+type SearchKind = (typeof searchKinds)[number][0]
+
+function searchAddress(query: string, kind: SearchKind): string {
+  const params = new URLSearchParams()
+  if (query) params.set('q', query)
+  if (kind !== 'songs') params.set('kind', kind)
+  return params.size ? '/search?' + params : '/search'
+}
+
+function searchPage(signal: AbortSignal): HTMLElement {
+  const params = new URLSearchParams(location.search)
+  const query = params.get('q')?.trim() ?? ''
+  const kind = searchKinds.find(([kind]) => kind === params.get('kind'))?.[0] ?? 'songs'
+  const pane = page('搜索')
+  const form = el('form', 'search-form')
+  form.setAttribute('role', 'search')
+  const input = el('input')
+  input.type = 'search'
+  input.name = 'q'
+  input.setAttribute('aria-label', '关键词')
+  input.placeholder = '曲名、歌手或关键词'
+  input.autocomplete = 'off'
+  input.maxLength = 120
+  input.required = true
+  input.value = query
+  if (!query) input.dataset.initialFocus = ''
+  const submit = button('搜索')
+  submit.type = 'submit'
+  form.append(input, submit)
+  form.addEventListener('submit', event => {
+    event.preventDefault()
+    const text = input.value.trim()
+    if (text) navigate(searchAddress(text, kind))
+  })
+  const categories = el('nav', 'catalog-nav')
+  categories.setAttribute('aria-label', '搜索类型')
+  for (const [category, title] of searchKinds) {
+    const anchor = link(searchAddress(query, category), title)
+    if (category === kind) anchor.setAttribute('aria-current', 'page')
+    categories.append(anchor)
+  }
+  pane.append(form, categories)
+  if (!query) return pane
+
+  const list = el('ul', 'list')
+  list.setAttribute('aria-label', '搜索结果')
+  const actionState = message()
+  const status = message()
+  const actions = el('div', 'load-more')
+  const retry = button('重试', 'text-button')
+  retry.hidden = true
+  actions.append(retry)
+  pane.append(actionState, list, status, actions)
+  const showCover = listCovers(main, signal)
+  const ids = new Set<string>()
+  const prefix = kind === 'artists' ? '/artists/' : kind === 'albums' ? '/collection/album/' : '/collection/playlist/'
+  if (kind === 'songs') watchRows(list)
+  let next: number | null = 0
+  let loading = false
+  const watchEnd = watchListEnd(list, signal, () => { void load() })
+  retry.addEventListener('click', () => { void load() })
+
+  async function load(): Promise<void> {
+    if (next === null || loading) return
+    loading = true
+    watchEnd(false)
+    list.setAttribute('aria-busy', 'true')
+    retry.hidden = true
+    status.textContent = ''
+    const search = new URLSearchParams({ q: query, kind, offset: String(next) })
+    try {
+      const result = await api<Pick<ResultPage<Track | Collection>, 'items' | 'next'>>('/search?' + search, undefined, signal)
+      if (signal.aborted) return
+      for (const entry of result.items) {
+        if (ids.has(entry.id)) continue
+        ids.add(entry.id)
+        const row = 'kind' in entry
+          ? songRow(entry, showCover, () =>
+            control({ type: 'play_search', tracks: [...ids], track: entry.id }, actionState), actionState)
+          : collectionRow(entry, prefix, showCover)
+        list.append(row)
+      }
+      if (!list.childElementCount) status.textContent = '没有找到相关结果'
+      if (kind === 'songs') currentListView?.(playback)
+      next = result.next
+    } catch (error) {
+      if (signal.aborted) return
+      status.textContent = errorText(error)
+      retry.hidden = false
+    } finally {
+      loading = false
+      list.removeAttribute('aria-busy')
+      watchEnd(next !== null && retry.hidden)
+    }
+  }
+
+  void load()
+  return pane
+}
+
+function watchListEnd(list: HTMLElement, signal: AbortSignal, load: () => void): (enabled: boolean) => void {
+  const observer = new IntersectionObserver(entries => {
+    if (!signal.aborted && entries.some(entry => entry.isIntersecting)) load()
+  }, { root: main, rootMargin: '420px 0px' })
+  signal.addEventListener('abort', () => observer.disconnect(), { once: true })
+  return enabled => {
+    observer.disconnect()
+    if (enabled && !signal.aborted && list.lastElementChild) observer.observe(list.lastElementChild)
+  }
+}
+
+function watchRows(list: HTMLElement): void {
+  currentListView = state => {
+    for (const row of list.querySelectorAll<HTMLButtonElement>('button[data-row]')) {
+      if (row.dataset.row === trackKey(state.track)) row.setAttribute('aria-current', 'true')
+      else row.removeAttribute('aria-current')
+    }
+  }
+}
+
+function songRow(
+  track: Track, showCover: typeof cover, play: () => Promise<boolean>, status: HTMLElement,
+): HTMLElement {
+  const item = el('li', 'row track')
+  const action = button(track.title, 'row-title row-play')
+  const art = el('span', 'thumb')
+  showCover(art, track.artwork)
+  const details = el('span', 'row-main')
+  details.append(action)
+  const credits = trackCredits(track, true)
+  if (credits.length) {
+    const secondary = el('span', 'secondary')
+    secondary.append(...credits)
+    details.append(secondary)
+  }
+  item.append(art, details, el('span', 'row-time', time(track.duration_ms)))
+  action.dataset.row = trackKey(track)
+  item.addEventListener('click', event => {
+    if (action.disabled || (event.target as Element).closest('a')) return
+    action.disabled = true
+    status.textContent = ''
+    void play().finally(() => { action.disabled = false })
+  })
+  return item
 }
 
 function songList(
@@ -513,40 +728,47 @@ function songList(
   const list = el('ul', 'list')
   const showCover = listCovers(main, signal)
   list.setAttribute('aria-label', title)
-  currentListView = state => {
-    for (const row of list.querySelectorAll('button[data-row]')) {
-      if ((row as HTMLButtonElement).dataset.row === trackKey(state.track)) row.setAttribute('aria-current', 'true')
-      else row.removeAttribute('aria-current')
-    }
-  }
-  const row = (track: Track): HTMLElement => {
-    const item = el('li')
-    const action = button('', 'row track')
-    const art = el('span', 'thumb')
-    showCover(art, track.artwork)
-    const main = el('span', 'row-main')
-    main.append(el('span', 'row-title', track.title))
-    if (track.artist) main.append(el('span', 'secondary', track.artist))
-    action.append(art, main, el('span', 'row-time', time(track.duration_ms)))
-    action.dataset.row = trackKey(track)
-    action.addEventListener('click', () => {
-      action.disabled = true
-      actionState.textContent = ''
-      void control({ type: 'play', source, id, track: track.id }, actionState).then(ok => {
-        if (ok) actionState.textContent = ''
-      }).finally(() => { action.disabled = false })
-    })
-    item.append(action)
-    return item
-  }
+  watchRows(list)
+  let through = 0
+  const row = (track: Track) => songRow(track, showCover, () =>
+    control({ type: 'play', source, id, track: track.id, through: source === 'artist' ? through : undefined }, actionState), actionState)
   pane.append(actionState, list)
-  paged(pane, list, source, id, signal, row, '这里还没有曲目', () => currentListView?.(playback))
+  paged(pane, list, source, id, signal, row, '这里还没有曲目', offset => {
+    through = offset
+    currentListView?.(playback)
+  })
   return pane
 }
 
-function catalog(title: string, type: 'playlists' | 'albums' | 'podcasts', signal: AbortSignal): HTMLElement {
-  const pane = page(title)
-  if (type !== 'podcasts') {
+function collectionRow(item: Collection, prefix: string, showCover: typeof cover): HTMLElement {
+  const row = el('li', 'row collection')
+  const anchor = detailLink(prefix + item.id, item.title)
+  anchor.className = 'row-title'
+  anchor.dataset.row = item.id
+  const image = el('span', 'thumb')
+  const details = el('span', 'row-main')
+  details.append(anchor)
+  if (item.detail || item.artists.length) {
+    const credit = el('span', 'secondary')
+    if (item.artists.length) credit.append(...artistCredits(item.artists, ''))
+    else credit.textContent = item.detail
+    details.append(credit)
+  }
+  showCover(image, item.artwork)
+  row.append(image, details, glyph('forward'))
+  row.addEventListener('click', event => {
+    if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
+      && !(event.target as Element).closest('a')) navigate(anchor.href, 'push', item.title)
+  })
+  return row
+}
+
+function catalog(
+  title: string, type: 'playlists' | 'albums' | 'podcasts' | 'artist_albums', signal: AbortSignal,
+  id?: string, back?: { href: string; text: string },
+): HTMLElement {
+  const pane = page(title, back)
+  if (type === 'playlists' || type === 'albums') {
     const nav = el('nav', 'catalog-nav')
     nav.setAttribute('aria-label', '收藏类型')
     const lists = link('/collection', '歌单')
@@ -558,44 +780,34 @@ function catalog(title: string, type: 'playlists' | 'albums' | 'podcasts', signa
   const list = el('ul', 'list')
   const showCover = listCovers(main, signal)
   pane.append(list)
-  paged(pane, list, type, undefined, signal, (item: Collection) => {
-    const row = el('li')
-    const prefix = type === 'podcasts' ? '/podcasts/' : type === 'albums' ? '/collection/album/' : '/collection/playlist/'
-    const anchor = link(prefix + item.id, '', 'row collection')
-    anchor.dataset.detail = item.title
-    anchor.dataset.row = item.id
-    const image = el('span', 'thumb')
-    const details = el('span', 'row-main')
-    details.append(el('span', 'row-title', item.title))
-    if (item.detail) details.append(el('span', 'secondary', item.detail))
-    anchor.append(image, details, glyph('forward'))
-    showCover(image, item.artwork)
-    row.append(anchor)
-    return row
-  }, type === 'podcasts' ? '还没有订阅播客' : '这里还没有收藏')
+  const prefix = type === 'podcasts' ? '/podcasts/' : type === 'playlists' ? '/collection/playlist/' : '/collection/album/'
+  const empty = type === 'podcasts' ? '还没有订阅播客' : type === 'artist_albums' ? '这里还没有专辑' : '这里还没有收藏'
+  paged(pane, list, type, id, signal, (item: Collection) => collectionRow(item, prefix, showCover), empty)
   return pane
 }
 
 function paged<T>(
   pane: HTMLElement, list: HTMLElement, source: string, id: string | undefined,
-  signal: AbortSignal, row: (item: T) => HTMLElement, empty: string, after?: () => void,
+  signal: AbortSignal, row: (item: T) => HTMLElement, empty: string, after?: (lastOffset: number) => void,
 ): void {
   const status = message()
   const actions = el('div', 'load-more')
-  const more = button('显示更多', 'text-button')
   const retry = button('重试刷新', 'text-button')
-  more.hidden = true
   retry.hidden = true
-  actions.append(more, retry)
+  actions.append(retry)
   pane.append(status, actions)
   const pages = new Map<number, ResultPage<T>>()
   const polling = new Set<number>()
   let firstOffset = 0
   let error = ''
   let loading = false
+  let failedOffset: number | undefined
   let nextOffset: number | null = 0
-  more.addEventListener('click', () => { if (nextOffset !== null) void load(nextOffset) })
-  retry.addEventListener('click', () => { void refresh(true) })
+  const watchEnd = watchListEnd(list, signal, () => { if (nextOffset !== null) void load(nextOffset) })
+  retry.addEventListener('click', () => {
+    if (failedOffset === undefined) void refresh(true)
+    else void load(failedOffset, true)
+  })
   refreshList = () => { void refresh(false) }
 
   function request(offset: number, force = false) {
@@ -610,19 +822,22 @@ function paged<T>(
     const refreshing = [...pages.values()].some(page => page.refreshing)
     const failed = [...pages.values()].some(page => page.refresh_error)
     status.textContent = error || (failed ? '暂时无法刷新曲库' : !available && !loading && !refreshing ? empty : '')
-    more.hidden = nextOffset === null || !available
-    more.disabled = loading
     retry.hidden = !failed && !error
+    watchEnd(!loading && !error && nextOffset !== null)
   }
 
   function install(offset: number, result: ResultPage<T>): void {
     if (signal.aborted) return
     const prior = pages.get(offset)
+    const append = !prior && [...pages.keys()].every(key => key < offset)
     pages.set(offset, result)
     const offsets = [...pages.keys()].sort((a, b) => a - b)
     const last = pages.get(offsets.at(-1)!)!
     nextOffset = last.next
-    if (prior?.revision !== result.revision) {
+    if (append) {
+      list.append(...result.items.map(row))
+      after?.(offset)
+    } else if (prior?.revision !== result.revision) {
       const position = main.scrollTop
       const focused = list.contains(document.activeElement)
         ? (document.activeElement as HTMLElement).dataset.row : undefined
@@ -631,7 +846,7 @@ function paged<T>(
       if (focused) {
         list.querySelector<HTMLElement>('[data-row="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true })
       }
-      after?.()
+      after?.(offsets.at(-1)!)
     }
     if (result.refreshing && !polling.has(offset)) {
       polling.add(offset)
@@ -671,9 +886,10 @@ function paged<T>(
   async function load(offset: number, force = false) {
     if (loading) return
     loading = true
+    failedOffset = undefined
     error = ''
+    watchEnd(false)
     list.setAttribute('aria-busy', 'true')
-    more.disabled = true
     try {
       let batch = await request(offset, force)
       while (batch.items.length === 0 && batch.next !== null && !signal.aborted) {
@@ -685,6 +901,7 @@ function paged<T>(
     } catch (cause) {
       if (signal.aborted) return
       error = errorText(cause)
+      failedOffset = offset
       if (cause instanceof ApiError && cause.status === 403) {
         loading = false
         status.replaceChildren(link('/account', '登录网易云音乐', 'action'))

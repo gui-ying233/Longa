@@ -1,4 +1,4 @@
-import { file } from './api'
+import { artworkFile } from './api'
 
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K, className = '', text?: string,
@@ -17,6 +17,7 @@ const paths = {
   play: 'M7 5l12 7-12 7z',
   pause: 'M9 5v14m6-14v14',
   heart: 'M20.5 8.5c0 4-8.5 9.5-8.5 9.5s-8.5-5.5-8.5-9.5a4.25 4.25 0 0 1 8.5-.6 4.25 4.25 0 0 1 8.5.6Z',
+  heartbeat: 'M20.5 8.5c0 4-8.5 9.5-8.5 9.5s-8.5-5.5-8.5-9.5a4.25 4.25 0 0 1 8.5-.6 4.25 4.25 0 0 1 8.5.6ZM7.5 11h2l1.2-2.3 2.2 4.8 1.3-2.5h2.3',
   volume: 'M11 5 6 9H3v6h3l5 4zm4 4a4 4 0 0 1 0 6m2.5-8a7 7 0 0 1 0 10',
   mute: 'M11 5 6 9H3v6h3l5 4zm4 5 5 5m0-5-5 5',
   more: 'M5 12h.01m6.99 0h.01m6.99 0h.01',
@@ -82,32 +83,53 @@ export function time(milliseconds: number): string {
   return parts.join(':')
 }
 
-const artwork = new Map<string, { pending: Promise<Blob>; size: number }>()
+interface ArtworkEntry {
+  pending: Promise<{ url: string; size: number }>
+  url?: string
+  size: number
+  loading: number
+  cached: boolean
+}
+
+const artwork = new Map<string, ArtworkEntry>()
 const maxArtworkBytes = 32 * 1024 * 1024
 const maxArtworkEntries = 96
 const attached = new WeakMap<HTMLElement, string | null>()
 
-function loadArtwork(id: string): Promise<Blob> {
+function loadArtwork(id: string): ArtworkEntry {
   const cached = artwork.get(id)
   if (cached) {
     artwork.delete(id)
     artwork.set(id, cached)
-    return cached.pending
+    return cached
   }
-  const entry = { pending: file('/artwork/' + encodeURIComponent(id)), size: 0 }
+  const entry: ArtworkEntry = {
+    pending: artworkFile(id).then(blob => ({ url: URL.createObjectURL(blob), size: blob.size })),
+    size: 0, loading: 0, cached: true,
+  }
   artwork.set(id, entry)
-  void entry.pending.then(blob => {
-    entry.size = blob.size
+  void entry.pending.then(value => {
+    entry.url = value.url
+    entry.size = value.size
     let bytes = 0
     for (const image of artwork.values()) bytes += image.size
     for (const [key, image] of artwork) {
       if (bytes <= maxArtworkBytes && artwork.size <= maxArtworkEntries) break
       if (!image.size) continue
       artwork.delete(key)
+      image.cached = false
+      releaseArtwork(image)
       bytes -= image.size
     }
   }, () => artwork.delete(id))
-  return entry.pending
+  return entry
+}
+
+function releaseArtwork(entry: ArtworkEntry): void {
+  if (!entry.cached && !entry.loading && entry.url) {
+    URL.revokeObjectURL(entry.url)
+    entry.url = undefined
+  }
 }
 
 export function cover(frame: HTMLElement, id: string | null): void {
@@ -115,18 +137,26 @@ export function cover(frame: HTMLElement, id: string | null): void {
   attached.set(frame, id)
   frame.replaceChildren()
   if (!id) return
-  void loadArtwork(id).then(blob => {
-    if (!frame.isConnected || attached.get(frame) !== id) return
+  const entry = loadArtwork(id)
+  entry.loading++
+  const release = () => {
+    entry.loading--
+    releaseArtwork(entry)
+  }
+  void entry.pending.then(({ url }) => {
+    if (!frame.isConnected || attached.get(frame) !== id) {
+      release()
+      return
+    }
     const image = el('img')
     image.alt = ''
     image.decoding = 'async'
-    const url = URL.createObjectURL(blob)
-    const release = () => URL.revokeObjectURL(url)
     image.addEventListener('load', release, { once: true })
     image.addEventListener('error', release, { once: true })
     image.src = url
     frame.replaceChildren(image)
   }, () => {
+    release()
     if (attached.get(frame) === id) attached.delete(frame)
   })
 }

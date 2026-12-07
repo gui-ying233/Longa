@@ -9,7 +9,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use axum::{body::Bytes, http::header};
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -26,15 +27,32 @@ type Fetch = OnceCell<Option<Image>>;
 
 struct Cache {
     directory: PathBuf,
-    urls: Mutex<HashMap<String, Url>>,
+    urls: Mutex<HashMap<String, Location>>,
     fetching: Mutex<HashMap<String, Weak<Fetch>>>,
     writes: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct Location {
+    url: Url,
+    mirrors: Vec<Url>,
 }
 
 #[derive(Clone)]
 pub struct Image {
     pub mime: &'static str,
     pub bytes: Bytes,
+    pub digest: [u8; 20],
+}
+
+impl Image {
+    fn new(mime: &'static str, bytes: Bytes) -> Self {
+        Self {
+            mime,
+            digest: Sha1::digest(&bytes).into(),
+            bytes,
+        }
+    }
 }
 
 impl Artwork {
@@ -49,12 +67,18 @@ impl Artwork {
 
     pub fn identify(&self, input: Option<&str>) -> Option<String> {
         let url = Url::parse(input?).ok()?;
-        let key = hex::encode(Sha256::digest(url.as_str()));
+        let key = image_key(&url);
         let mut urls = self.0.urls.lock().unwrap();
         if urls.len() >= 8192 && !urls.contains_key(&key) {
             urls.clear();
         }
-        urls.entry(key.clone()).or_insert(url);
+        let location = urls.entry(key.clone()).or_insert_with(|| Location {
+            url: url.clone(),
+            mirrors: Vec::new(),
+        });
+        if location.url != url && location.mirrors.len() < 7 && !location.mirrors.contains(&url) {
+            location.mirrors.push(url);
+        }
         Some(key)
     }
 
@@ -79,21 +103,41 @@ impl Artwork {
 
     async fn load(&self, key: &str, transport: &Transport) -> Result<Option<Image>> {
         let path = self.0.directory.join(key);
+        let location = self.0.urls.lock().unwrap().get(key).cloned();
         if let Some(image) = tokio::task::spawn_blocking({
+            let store = self.0.clone();
             let path = path.clone();
-            move || read(&path)
+            let known = location.clone();
+            move || {
+                read(&path).or_else(|| {
+                    let known = known?;
+                    for url in std::iter::once(known.url).chain(known.mirrors) {
+                        // Previous Longa versions stored these files under a hash of the original URL.
+                        let old_path = store
+                            .directory
+                            .join(hex::encode(Sha256::digest(url.as_str())));
+                        if let Some(image) = read(&old_path) {
+                            let _guard = store.writes.lock().unwrap();
+                            if !path.exists() {
+                                let _ = fs::rename(old_path, &path);
+                            }
+                            return Some(image);
+                        }
+                    }
+                    None
+                })
+            }
         })
         .await?
         {
             return Ok(Some(image));
         }
 
-        let url = self.0.urls.lock().unwrap().get(key).cloned();
-        let Some(url) = url else {
+        let Some(location) = location else {
             return Ok(None);
         };
         let reply = transport
-            .get(Resource::Artwork, url, Default::default())
+            .get(Resource::Artwork, location.url, Default::default())
             .await?;
         ensure!(reply.response.status().is_success(), "暂时无法读取封面");
         let mime = reply
@@ -106,7 +150,7 @@ impl Artwork {
             .ok_or_else(|| anyhow::anyhow!("封面格式不受支持"))?;
         let bytes = reply.bytes(MAX_IMAGE).await?;
         ensure!(!bytes.is_empty(), "封面内容为空");
-        let image = Image { mime, bytes };
+        let image = Image::new(mime, bytes);
         let store = self.0.clone();
         let copy = image.clone();
         tokio::task::spawn_blocking(move || {
@@ -120,6 +164,27 @@ impl Artwork {
     }
 }
 
+fn image_key(url: &Url) -> String {
+    let mirror = url
+        .host_str()
+        .and_then(|host| host.strip_suffix(".music.126.net"))
+        .and_then(|subdomain| subdomain.strip_prefix('p'))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|ch| ch.is_ascii_digit()));
+    if !mirror
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return hex::encode(Sha1::digest(url.as_str()));
+    }
+    let mut canonical = url.clone();
+    let _ = canonical.set_scheme("https");
+    let _ = canonical.set_host(Some("p1.music.126.net"));
+    canonical.set_fragment(None);
+    hex::encode(Sha1::digest(canonical.as_str()))
+}
+
 fn mime(value: &str) -> Option<&'static str> {
     match value.trim() {
         "image/jpeg" | "image/jpg" => Some("image/jpeg"),
@@ -127,12 +192,15 @@ fn mime(value: &str) -> Option<&'static str> {
         "image/gif" => Some("image/gif"),
         "image/webp" => Some("image/webp"),
         "image/avif" => Some("image/avif"),
+        "image/heic" => Some("image/heic"),
+        "image/heif" => Some("image/heif"),
+        "image/jxl" => Some("image/jxl"),
         _ => None,
     }
 }
 
 fn is_key(value: &str) -> bool {
-    value.len() == 64
+    matches!(value.len(), 40 | 64)
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -163,7 +231,7 @@ fn read(path: &Path) -> Option<Image> {
     {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some(Image { mime, bytes })
+    Some(Image::new(mime, bytes))
 }
 
 fn write(directory: &Path, path: &Path, image: &Image) -> io::Result<()> {

@@ -9,9 +9,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
@@ -30,11 +30,13 @@ use crate::{
     desktop::{self, Desktop, browser::Tabs},
     library::{
         Library,
-        artwork::Artwork,
-        netease::{CatalogKind, Netease, QrState, SignInRequired, token},
+        netease::{
+            ARTIST_TRACKS_LIMIT, CatalogKind, MAX_SEARCH_RESULTS, Netease, QrState, SEARCH_LIMIT,
+            SearchItems, SearchKind, SignInRequired, token,
+        },
     },
     model::{
-        Collection, DEFAULT_PORT, Media, MediaKind, OutputDevice, Playback, ProxyMode,
+        Artist, Collection, DEFAULT_PORT, Media, MediaKind, OutputDevice, Playback, ProxyMode,
         ProxySettings, Quality, Settings, Shortcut, Shortcuts, Source, Theme,
     },
     network::{Resource, Transport},
@@ -47,6 +49,7 @@ use crate::{
 struct Frontend;
 
 const RELEASE_API: &str = "https://api.github.com/repos/gui-ying233/Longa/releases/latest";
+const MAX_ARTIST_RESULTS: usize = 10_000;
 
 #[derive(Clone)]
 pub struct Web {
@@ -58,7 +61,6 @@ pub struct Web {
     library: Library,
     player: Player,
     routes: Arc<Mutex<Sessions>>,
-    artwork: Artwork,
     settings_gate: Arc<tokio::sync::Mutex<()>>,
     update: Arc<Mutex<Option<UpdateAsset>>>,
     desktop: Desktop,
@@ -69,6 +71,23 @@ pub struct Web {
 struct Sessions {
     tickets: HashMap<String, Instant>,
     browsers: HashMap<String, Instant>,
+}
+
+impl Sessions {
+    fn refresh_browser<'a>(&mut self, headers: &'a HeaderMap, now: Instant) -> Option<&'a str> {
+        let token = headers
+            .get(header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?;
+        let expires = self.browsers.get_mut(token)?;
+        if *expires <= now {
+            self.browsers.remove(token);
+            return None;
+        }
+        *expires = now + Duration::from_secs(7 * 86_400);
+        Some(token)
+    }
 }
 
 #[derive(Clone)]
@@ -139,7 +158,6 @@ impl Web {
         quit: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let listener = Listener::new(port);
-        let artwork = Artwork::new(storage.artwork_cache_dir());
         Self {
             origin: web_origin(port).into(),
             active: Arc::new(Mutex::new(listener.clone())),
@@ -149,7 +167,6 @@ impl Web {
             library,
             player,
             routes: Default::default(),
-            artwork,
             settings_gate: Default::default(),
             update: Default::default(),
             desktop,
@@ -223,6 +240,7 @@ impl Web {
             .route("/events", get(events))
             .route("/player", post(player))
             .route("/library/{kind}", get(library))
+            .route("/search", get(search))
             .route("/artwork/{id}", get(artwork))
             .route("/lyrics/{id}", get(lyrics))
             .route("/account", get(account))
@@ -255,16 +273,19 @@ impl Web {
             kind: track.kind,
             title: track.title.clone(),
             artist: track.artist.clone(),
+            artists: track.artists.iter().map(artist_credit).collect(),
             album: track.album.clone(),
+            album_id: track.album_id.map(|id| id.to_string()),
             duration_ms: track.duration_ms,
-            artwork: self.artwork.identify(track.cover.as_deref()),
+            artwork: self.library.artwork.identify(track.cover.as_deref()),
         }
     }
 
     fn collection(&self, item: &Collection) -> Value {
         json!({
             "id": item.id.to_string(), "title": item.title, "detail": item.detail,
-            "artwork": self.artwork.identify(item.cover.as_deref()),
+            "artists": item.artists.iter().map(artist_credit).collect::<Vec<_>>(),
+            "artwork": self.library.artwork.identify(item.cover.as_deref()),
         })
     }
 
@@ -287,9 +308,15 @@ struct Track {
     kind: MediaKind,
     title: String,
     artist: String,
+    artists: Vec<Value>,
     album: String,
+    album_id: Option<String>,
     duration_ms: u64,
     artwork: Option<String>,
+}
+
+fn artist_credit(artist: &Artist) -> Value {
+    json!({"name": artist.name, "id": artist.id.map(|id| id.to_string())})
 }
 
 struct WebError(StatusCode, String);
@@ -322,13 +349,23 @@ async fn boundary(State(web): State<Web>, request: Request, next: Next) -> Respo
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|origin| origin.to_str().ok());
-    let same_origin = origin == Some(web.origin.as_ref());
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     let local_alias = host.is_some_and(|value| {
         value == format!("localhost:{}", web.listener.port)
             || (web.listener.port == 80 && value == "localhost")
     });
-    if read && local_alias {
+    let local_host =
+        host == Some(expected) || (web.listener.port == 80 && host == Some("127.0.0.1:80"));
+    let proxy_host = if local_host || local_alias {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|value| value.to_str().ok())
+    } else {
+        host
+    };
+    let proxied = (read || origin.is_some())
+        && proxy_host.is_some_and(|host| proxy_origin(&web, host, origin));
+    if !proxied && read && local_alias {
         let path = request
             .uri()
             .path_and_query()
@@ -336,15 +373,17 @@ async fn boundary(State(web): State<Web>, request: Request, next: Next) -> Respo
         return axum::response::Redirect::temporary(&format!("{}{path}", web.origin))
             .into_response();
     }
-    let same_host =
-        host == Some(expected) || (web.listener.port == 80 && host == Some("127.0.0.1:80"));
-    if !same_host || (origin.is_some() && !same_origin) || (!read && !same_origin) {
-        return WebError(StatusCode::FORBIDDEN, "请使用 Longa 的本地地址连接".into())
-            .into_response();
+    let local = local_host && (read && origin.is_none() || origin == Some(web.origin.as_ref()));
+    if !local && !proxied {
+        return WebError(
+            StatusCode::FORBIDDEN,
+            "请从 WebUI 的同源地址连接 Longa".into(),
+        )
+        .into_response();
     }
     let active = web.active.lock().unwrap().port;
     if web.listener.port != active {
-        if read && !request.uri().path().starts_with("/api/") {
+        if !proxied && read && !request.uri().path().starts_with("/api/") {
             let path = request
                 .uri()
                 .path_and_query()
@@ -368,27 +407,48 @@ async fn boundary(State(web): State<Web>, request: Request, next: Next) -> Respo
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
+fn proxy_origin(web: &Web, host: &str, origin: Option<&str>) -> bool {
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    if host.contains('@') {
+        return false;
+    }
+    let Some(origin) = origin else {
+        return true;
+    };
+    // A TLS-terminating proxy can pass Host through without adding forwarding headers.
+    let scheme = if origin.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let Ok(address) = Url::parse(&format!("{scheme}://{authority}")) else {
+        return false;
+    };
+    origin == address.origin().ascii_serialization()
+        && (scheme == "https"
+            || web
+                .storage
+                .settings()
+                .http_origins
+                .iter()
+                .any(|saved| saved == origin))
+}
+
 async fn authorized(State(web): State<Web>, request: Request, next: Next) -> Response {
-    let valid = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| {
-            let mut sessions = web.routes.lock().unwrap();
-            let now = Instant::now();
-            sessions.browsers.retain(|_, until| *until > now);
-            if let Some(expires) = sessions.browsers.get_mut(token) {
-                *expires = now + Duration::from_secs(7 * 86_400);
-                true
-            } else {
-                false
-            }
-        });
+    let valid = web
+        .routes
+        .lock()
+        .unwrap()
+        .refresh_browser(request.headers(), Instant::now())
+        .is_some();
     if !valid {
         return WebError(StatusCode::UNAUTHORIZED, "会话已结束，请刷新页面".into()).into_response();
     }
@@ -400,7 +460,11 @@ struct Pairing {
     ticket: String,
 }
 
-async fn exchange(State(web): State<Web>, Json(pairing): Json<Pairing>) -> WebResult<Json<Value>> {
+async fn exchange(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(pairing): Json<Pairing>,
+) -> WebResult<Json<Value>> {
     let mut sessions = web.routes.lock().unwrap();
     let now = Instant::now();
     if sessions
@@ -412,6 +476,9 @@ async fn exchange(State(web): State<Web>, Json(pairing): Json<Pairing>) -> WebRe
             StatusCode::UNAUTHORIZED,
             "这个页面的打开链接已失效".into(),
         ));
+    }
+    if let Some(previous) = sessions.refresh_browser(&headers, now) {
+        return Ok(Json(json!({"token": previous})));
     }
     let token = token(32)?;
     sessions.browsers.retain(|_, until| *until > now);
@@ -467,11 +534,47 @@ async fn frontend(State(web): State<Web>, request: Request) -> Response {
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     };
-    (
-        [(header::CONTENT_TYPE, mime)],
-        Body::from(Bytes::from(file.data.into_owned())),
+    let cache_control = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+    cached_asset(
+        request.headers(),
+        mime,
+        Bytes::from_owner(file.data),
+        &file.metadata.sha256_hash(),
+        cache_control,
     )
-        .into_response()
+}
+
+fn cached_asset(
+    request: &HeaderMap,
+    mime: &'static str,
+    data: Bytes,
+    digest: &[u8],
+    cache_control: &'static str,
+) -> Response {
+    let etag = format!("\"{}\"", hex::encode(digest));
+    let unchanged = request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+        .any(|value| value == "*" || value.trim_start_matches("W/") == etag);
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, mime)], data).into_response()
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    response
+        .headers_mut()
+        .insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+    response
 }
 
 async fn snapshot(State(web): State<Web>) -> Json<Value> {
@@ -538,6 +641,11 @@ enum PlayerCommand {
         source: String,
         id: Option<String>,
         track: Option<String>,
+        through: Option<usize>,
+    },
+    PlaySearch {
+        tracks: Vec<String>,
+        track: String,
     },
     Toggle,
     Next,
@@ -561,37 +669,55 @@ async fn player(
     State(web): State<Web>,
     Json(command): Json<PlayerCommand>,
 ) -> WebResult<Json<Value>> {
+    let account = web.netease.profile().map(|profile| profile.id);
     let action = match command {
-        PlayerCommand::Play { source, id, track } => {
+        PlayerCommand::Play {
+            source,
+            id,
+            track,
+            through,
+        } => {
             let source = parse_source(&source, id.as_deref())?;
-            let account = web.netease.profile().map(|profile| profile.id);
-            let items = if source == Source::Fm {
-                Arc::new(web.netease.songs(&source).await?)
-            } else {
-                web.library.songs(&source).await?
+            let items = match &source {
+                Source::Fm => Arc::new(web.netease.songs(&source).await?),
+                Source::Artist(id) => {
+                    let through = through.unwrap_or_default();
+                    validate_artist_offset(through)?;
+                    let mut tracks = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for offset in (0..=through).step_by(ARTIST_TRACKS_LIMIT) {
+                        let page = web.library.artist_tracks(*id, offset, false).await?.data;
+                        tracks.extend(
+                            page.items
+                                .iter()
+                                .filter(|track| seen.insert(track.id))
+                                .cloned(),
+                        );
+                        if !page.more {
+                            break;
+                        }
+                    }
+                    Arc::new(tracks)
+                }
+                _ => web.library.songs(&source).await?,
             };
-            let index = if let Some(track) = track {
-                let id = track.parse::<u64>().ok();
-                items
-                    .iter()
-                    .position(|item| Some(item.id) == id)
-                    .context("列表已更新，请刷新后重试")?
-            } else {
-                0
-            };
-            if items.is_empty() {
-                return Err(WebError(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "这里暂时没有可播放的曲目".into(),
-                ));
+            play_queue(source, items, track.as_deref())?
+        }
+        PlayerCommand::PlaySearch { tracks, track } => {
+            if tracks.len() > MAX_SEARCH_RESULTS || !tracks.contains(&track) {
+                return Err(WebError(StatusCode::BAD_REQUEST, "搜索结果已失效".into()));
             }
-            if account != web.netease.profile().map(|profile| profile.id) {
-                return Err(WebError(
-                    StatusCode::CONFLICT,
-                    "账号已切换，请刷新列表".into(),
-                ));
-            }
-            Action::Play(source, items, index)
+            let mut seen = std::collections::HashSet::new();
+            let ids = tracks
+                .iter()
+                .map(|id| id.parse::<u64>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| WebError(StatusCode::BAD_REQUEST, "曲目编号无效".into()))?
+                .into_iter()
+                .filter(|id| *id > 0 && seen.insert(*id))
+                .collect();
+            let items = Arc::new(web.netease.song_details(ids).await?);
+            play_queue(Source::Search, items, Some(&track))?
         }
         PlayerCommand::Toggle => Action::Toggle,
         PlayerCommand::Next => Action::Next,
@@ -618,25 +744,62 @@ async fn player(
             return Ok(Json(json!({"liked": like})));
         }
     };
+    if matches!(&action, Action::Play(..))
+        && account != web.netease.profile().map(|profile| profile.id)
+    {
+        return Err(WebError(
+            StatusCode::CONFLICT,
+            "账号已切换，请刷新列表".into(),
+        ));
+    }
     web.player.command(action).await?;
     Ok(Json(web.playback(&web.player.snapshot())))
 }
 
-fn parse_source(kind: &str, id: Option<&str>) -> WebResult<Source> {
-    let id = || {
-        id.and_then(|id| id.parse().ok())
-            .filter(|id| *id > 0)
-            .ok_or_else(|| WebError(StatusCode::BAD_REQUEST, "列表编号无效".into()))
+fn play_queue(source: Source, items: Arc<Vec<Media>>, track: Option<&str>) -> WebResult<Action> {
+    if items.is_empty() {
+        return Err(WebError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "这里暂时没有可播放的曲目".into(),
+        ));
+    }
+    let index = if let Some(track) = track {
+        let id = track.parse::<u64>().ok();
+        items
+            .iter()
+            .position(|item| Some(item.id) == id)
+            .ok_or_else(|| WebError(StatusCode::CONFLICT, "列表已更新，请刷新后重试".into()))?
+    } else {
+        0
     };
+    Ok(Action::Play(source, items, index))
+}
+
+fn parse_source(kind: &str, id: Option<&str>) -> WebResult<Source> {
+    let id = || parse_id(id);
     Ok(match kind {
         "likes" => Source::Likes,
         "daily" => Source::Daily,
         "fm" => Source::Fm,
         "playlist" => Source::Playlist(id()?),
         "album" => Source::Album(id()?),
+        "artist" => Source::Artist(id()?),
         "podcast" => Source::Podcast(id()?),
         _ => return Err(WebError(StatusCode::NOT_FOUND, "找不到列表".into())),
     })
+}
+
+fn parse_id(id: Option<&str>) -> WebResult<u64> {
+    id.and_then(|id| id.parse().ok())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| WebError(StatusCode::BAD_REQUEST, "列表编号无效".into()))
+}
+
+fn validate_artist_offset(offset: usize) -> WebResult<()> {
+    if offset >= MAX_ARTIST_RESULTS || !offset.is_multiple_of(ARTIST_TRACKS_LIMIT) {
+        return Err(WebError(StatusCode::BAD_REQUEST, "歌手曲目页码无效".into()));
+    }
+    Ok(())
 }
 
 fn source_name(source: &Source) -> &'static str {
@@ -646,9 +809,51 @@ fn source_name(source: &Source) -> &'static str {
         Source::Fm => "fm",
         Source::Playlist(_) => "playlist",
         Source::Album(_) => "album",
+        Source::Artist(_) => "artist",
         Source::Podcast(_) => "podcast",
+        Source::Search => "search",
         Source::Heart => "heart",
     }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default)]
+    kind: SearchKind,
+    #[serde(default)]
+    offset: usize,
+}
+
+async fn search(
+    State(web): State<Web>,
+    Query(query): Query<SearchQuery>,
+) -> WebResult<Json<Value>> {
+    let text = query.q.trim();
+    if text.is_empty() || text.chars().count() > 120 {
+        return Err(WebError(
+            StatusCode::BAD_REQUEST,
+            "请输入 1 到 120 个字符的关键词".into(),
+        ));
+    }
+    if query.offset >= MAX_SEARCH_RESULTS || !query.offset.is_multiple_of(SEARCH_LIMIT) {
+        return Err(WebError(StatusCode::BAD_REQUEST, "搜索页码无效".into()));
+    }
+    let (results, next) = web.netease.search(text, query.kind, query.offset).await?;
+    let items = match results {
+        SearchItems::Songs(songs) => {
+            json!(songs.iter().map(|item| web.track(item)).collect::<Vec<_>>())
+        }
+        SearchItems::Collections(collections) => {
+            json!(
+                collections
+                    .iter()
+                    .map(|item| web.collection(item))
+                    .collect::<Vec<_>>()
+            )
+        }
+    };
+    Ok(Json(json!({"items": items, "next": next})))
 }
 
 #[derive(Deserialize)]
@@ -669,6 +874,7 @@ async fn library(
         "podcasts" => Some((CatalogKind::Podcasts, 30)),
         "playlists" => Some((CatalogKind::Playlists, 50)),
         "albums" => Some((CatalogKind::Albums, 30)),
+        "artist_albums" => Some((CatalogKind::ArtistAlbums(parse_id(page.id.as_deref())?), 30)),
         _ => None,
     };
     if let Some((catalog, limit)) = catalog {
@@ -685,6 +891,21 @@ async fn library(
         ));
     }
     let source = parse_source(&kind, page.id.as_deref())?;
+    if let Source::Artist(id) = source {
+        validate_artist_offset(offset)?;
+        let result = web.library.artist_tracks(id, offset, page.refresh).await?;
+        let items: Vec<_> = result
+            .data
+            .items
+            .iter()
+            .map(|track| web.track(track))
+            .collect();
+        let next = offset + ARTIST_TRACKS_LIMIT;
+        return Ok(Json(
+            json!({"items": items, "next": (result.data.more && next < MAX_ARTIST_RESULTS).then_some(next),
+            "revision": result.revision, "refreshing": result.refreshing, "refresh_error": result.error}),
+        ));
+    }
     let result = web.library.tracks(&source, page.refresh).await?;
     let tracks = &result.data;
     let limit = offset.saturating_add(75);
@@ -700,13 +921,28 @@ async fn library(
     ))
 }
 
-async fn artwork(State(web): State<Web>, Path(id): Path<String>) -> WebResult<Response> {
+async fn artwork(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> WebResult<Response> {
     let image = web
+        .library
         .artwork
         .get(&id, &web.netease.transport)
         .await?
         .ok_or_else(|| WebError(StatusCode::NOT_FOUND, "找不到封面".into()))?;
-    Ok(([(header::CONTENT_TYPE, image.mime)], image.bytes).into_response())
+    let mut response = cached_asset(
+        &headers,
+        image.mime,
+        image.bytes,
+        &image.digest,
+        "private, max-age=86400",
+    );
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    Ok(response)
 }
 
 async fn lyrics(
@@ -754,6 +990,7 @@ struct Preferences {
     quality: Option<Quality>,
     output_device: Option<String>,
     open_web_on_start: Option<bool>,
+    http_origins: Option<Vec<String>>,
     proxy: Option<ProxySettings>,
     proxy_password: Option<String>,
 }
@@ -764,6 +1001,7 @@ async fn settings(
 ) -> WebResult<Json<Settings>> {
     let _gate = web.settings_gate.lock().await;
     let current = web.storage.settings();
+    let http_origins = data.http_origins.map(normalize_http_origins).transpose()?;
     let output_device = match data.output_device.as_deref() {
         None => current.output_device.clone(),
         Some("") => None,
@@ -824,6 +1062,9 @@ async fn settings(
         if let Some(enabled) = data.open_web_on_start {
             settings.open_web_on_start = enabled;
         }
+        if let Some(origins) = http_origins {
+            settings.http_origins = origins;
+        }
         settings.output_device = output_device;
         if requested_proxy {
             settings.proxy = proxy;
@@ -847,6 +1088,33 @@ async fn settings(
         })
         .await?;
     Ok(Json(saved))
+}
+
+fn normalize_http_origins(entries: Vec<String>) -> WebResult<Vec<String>> {
+    let invalid = || {
+        WebError(
+            StatusCode::BAD_REQUEST,
+            "请输入完整的 HTTP 地址，地址中可包含端口".into(),
+        )
+    };
+    let mut origins = Vec::new();
+    for entry in entries {
+        let url = Url::parse(entry.trim()).map_err(|_| invalid())?;
+        if url.scheme() != "http"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let origin = url.origin().ascii_serialization();
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    Ok(origins)
 }
 
 async fn output_devices() -> WebResult<Json<Vec<OutputDevice>>> {

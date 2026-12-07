@@ -13,6 +13,7 @@ pub struct Settings {
     pub volume: Volume,
     pub mode: Mode,
     pub port: u16,
+    pub http_origins: Vec<String>,
     pub shortcuts: Shortcuts,
     pub desktop_lyrics: bool,
     pub open_web_on_start: bool,
@@ -28,6 +29,7 @@ impl Default for Settings {
             volume: Volume::default(),
             mode: Mode::default(),
             port: DEFAULT_PORT,
+            http_origins: Vec::new(),
             shortcuts: Shortcuts::default(),
             desktop_lyrics: false,
             open_web_on_start: true,
@@ -160,12 +162,22 @@ pub enum MediaKind {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Artist {
+    pub id: Option<u64>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Media {
     pub id: u64,
     pub kind: MediaKind,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
     pub album: String,
+    #[serde(default)]
+    pub album_id: Option<u64>,
     pub duration_ms: u64,
     pub cover: Option<String>,
 }
@@ -175,6 +187,8 @@ pub struct Collection {
     pub id: u64,
     pub title: String,
     pub detail: String,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
     pub cover: Option<String>,
 }
 
@@ -187,6 +201,8 @@ pub enum Source {
     Podcast(u64),
     Playlist(u64),
     Album(u64),
+    Artist(u64),
+    Search,
     Heart,
 }
 

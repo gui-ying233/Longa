@@ -114,7 +114,6 @@ function networkPage(context: PreferencesContext): HTMLElement {
   network.append(form)
 
   const local = section('本地地址')
-  local.append(el('p', 'muted', location.host))
   const portForm = el('form')
   const port = field('优先端口', 'port', String(context.settings.port), 'number')
   port.input.min = '1'
@@ -136,7 +135,22 @@ function networkPage(context: PreferencesContext): HTMLElement {
       return moveToPort(result.port) ? null : '当前使用端口 ' + result.port
     })
   })
-  pane.append(network, local)
+  const reverse = section('反向代理')
+  const reverseForm = el('form')
+  const allowed = el('label', 'field')
+  const origins = el('textarea')
+  origins.rows = 2
+  origins.spellcheck = false
+  origins.autocapitalize = 'off'
+  origins.placeholder = 'http://music.local:8080'
+  origins.value = context.settings.http_origins.join('\n')
+  allowed.append(el('span', '', '允许的 HTTP 地址，每行一个'), origins)
+  reverseForm.append(allowed)
+  savePreferences(reverseForm, context, () => ({
+    http_origins: origins.value.split('\n').map(value => value.trim()).filter(Boolean),
+  }), () => { origins.value = context.settings.http_origins.join('\n') })
+  reverse.append(el('p', 'muted', 'HTTPS 反向代理可以直接访问。'), reverseForm)
+  pane.append(network, local, reverse)
   return pane
 }
 

@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rand::seq::SliceRandom;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::task::AbortOnDropHandle;
 
 pub mod audio;
 
@@ -21,7 +22,7 @@ use crate::{
     storage::Storage,
 };
 
-use self::audio::{Active, PlaybackRequest};
+use self::audio::{Active, PlaybackRequest, Prefetched};
 
 pub enum Action {
     Play(Source, Arc<Vec<Media>>, usize),
@@ -42,7 +43,13 @@ enum AsyncEvent {
     Seed(Option<u64>, Result<Option<Media>>),
     Queue(Option<u64>, Result<Arc<Vec<Media>>>),
     Likes(Option<u64>, u64, Result<Vec<u64>>),
-    Feed(u64, Source, Result<Vec<Media>>),
+    Credits(Option<u64>, u64, Vec<Media>),
+    Feed(u64, Source, Result<FeedBatch>),
+}
+
+struct FeedBatch {
+    seed: Option<u64>,
+    items: Vec<Media>,
 }
 
 type Request = (Action, oneshot::Sender<Result<()>>);
@@ -105,10 +112,12 @@ impl Player {
             async_tx,
             likes: likes.clone(),
             audio: None,
+            upcoming: None,
             epoch: 0,
             feed_epoch: 0,
             feed_pending: false,
             waiting_for_feed: false,
+            heart_seed: None,
             shuffle: Vec::new(),
             history: Vec::new(),
             skip_budget: 0,
@@ -166,10 +175,12 @@ struct Actor {
     async_tx: mpsc::Sender<AsyncEvent>,
     likes: Arc<std::sync::Mutex<LikeState>>,
     audio: Option<Active>,
+    upcoming: Option<Prefetched>,
     epoch: u64,
     feed_epoch: u64,
     feed_pending: bool,
     waiting_for_feed: bool,
+    heart_seed: Option<u64>,
     shuffle: Vec<usize>,
     history: Vec<usize>,
     skip_budget: usize,
@@ -233,6 +244,7 @@ impl Actor {
                     } else if was_liked != self.state.liked {
                         self.publish();
                     }
+                    self.prefetch_next();
                 }
             }
         }
@@ -258,8 +270,12 @@ impl Actor {
             Action::Toggle => {
                 self.state.error = None;
                 if self.waiting_for_feed {
-                    self.waiting_for_feed = false;
-                    self.state.status = Status::Paused;
+                    if self.state.status == Status::Paused {
+                        self.retry_feed();
+                    } else {
+                        self.waiting_for_feed = false;
+                        self.state.status = Status::Paused;
+                    }
                 } else if self.state.status != Status::Paused {
                     self.read_clock();
                     self.retry_at = None;
@@ -333,8 +349,9 @@ impl Actor {
                 if next == Mode::Heart {
                     let waiting = self.waiting_for_feed;
                     self.cancel_feed();
+                    self.heart_seed = None;
                     self.waiting_for_feed = waiting;
-                    self.fetch_feed(Source::Heart);
+                    self.retry_feed();
                 } else if self.queue.source == Some(Source::Heart) {
                     self.queue.source = None;
                     self.cancel_feed();
@@ -344,12 +361,7 @@ impl Actor {
                 }
             }
             Action::RetryFeed => {
-                self.state.error = None;
-                if self.state.mode == Mode::Heart {
-                    self.fetch_feed(Source::Heart);
-                } else if self.queue.source == Some(Source::Fm) {
-                    self.fetch_feed(Source::Fm);
-                }
+                self.retry_feed();
             }
             Action::Settings { reconnect, restart } => {
                 let preferences = self.storage.settings();
@@ -363,6 +375,7 @@ impl Actor {
                 }
                 if reconnect || restart {
                     self.drop_audio();
+                    self.upcoming = None;
                     self.retry_count = 0;
                     self.cancel_feed();
                     self.save();
@@ -407,6 +420,7 @@ impl Actor {
         self.state.mode = mode;
         self.shuffle.clear();
         self.history.clear();
+        self.upcoming = None;
         Ok(())
     }
 
@@ -451,6 +465,7 @@ impl Actor {
         self.last_audio_progress = Instant::now();
         self.epoch = self.epoch.wrapping_add(1);
         let preferences = self.storage.settings();
+        let prefetched = self.upcoming.take_if(|next| next.song == track.id);
         self.audio = Some(Active::start(
             PlaybackRequest {
                 epoch: self.epoch,
@@ -463,6 +478,7 @@ impl Actor {
             self.netease.clone(),
             self.directory.clone(),
             self.audio_tx.clone(),
+            prefetched,
         ));
         self.state.status = if self.retry_count > 0 {
             Status::Recovering
@@ -470,6 +486,7 @@ impl Actor {
             Status::Buffering
         };
         self.state.error = None;
+        self.prefetch_feed();
     }
 
     fn effective_volume(&self) -> f32 {
@@ -504,6 +521,12 @@ impl Actor {
         }
         self.queue.index = Some(index);
         self.state.track = self.queue.items.get(index).cloned();
+        self.upcoming = self.upcoming.take().filter(|next| {
+            self.state
+                .track
+                .as_ref()
+                .is_some_and(|track| track.id == next.song)
+        });
         self.state.position_ms = 0;
         self.state.preview = None;
         self.state.error = None;
@@ -515,7 +538,6 @@ impl Actor {
             .map_or(0, |track| track.duration_ms);
         if play {
             self.start();
-            self.prefetch();
         }
         self.prefetch_lyrics();
         self.save();
@@ -533,6 +555,18 @@ impl Actor {
             tokio::spawn(async move {
                 let _ = library.lyrics(id).await;
             });
+            if track.artists.is_empty()
+                && (!track.artist.is_empty() || !track.album.is_empty() && track.album_id.is_none())
+            {
+                let client = self.netease.clone();
+                let events = self.async_tx.clone();
+                let account = self.queue.account_id;
+                tokio::spawn(async move {
+                    if let Ok(items) = client.song_details(vec![id]).await {
+                        let _ = events.send(AsyncEvent::Credits(account, id, items)).await;
+                    }
+                });
+            }
         }
     }
 
@@ -543,41 +577,20 @@ impl Actor {
     }
 
     fn advance(&mut self, natural: bool) {
-        let Some(index) = self.queue.index else {
-            return;
-        };
-        if natural && self.state.mode == Mode::RepeatOne {
-            self.select(index, false, true);
+        if self.queue.index.is_none() {
             return;
         }
-        if let Some(source @ (Source::Fm | Source::Heart)) = self.queue.source.clone() {
-            if index + 1 < self.queue.items.len() {
-                self.select(index + 1, true, true);
-            } else {
-                self.drop_audio();
-                self.waiting_for_feed = true;
-                self.state.status = Status::Buffering;
-                self.fetch_feed(source);
+        if let Some(next) = self.next_index(natural) {
+            if self.feed_source().is_none() && self.state.mode == Mode::Shuffle {
+                self.shuffle.pop();
             }
-            return;
-        }
-        let next = match self.state.mode {
-            Mode::Shuffle => {
-                if self.shuffle.is_empty() {
-                    self.shuffle = (0..self.queue.items.len())
-                        .filter(|candidate| *candidate != index)
-                        .collect();
-                    self.shuffle.shuffle(&mut rand::rng());
-                }
-                self.shuffle.pop()
-            }
-            Mode::RepeatAll if !self.queue.items.is_empty() => {
-                Some((index + 1) % self.queue.items.len())
-            }
-            _ => (index + 1 < self.queue.items.len()).then_some(index + 1),
-        };
-        if let Some(next) = next {
             self.select(next, true, true);
+        } else if let Some(source) = self.feed_source() {
+            self.drop_audio();
+            self.waiting_for_feed = true;
+            self.state.status = Status::Buffering;
+            self.state.error = None;
+            self.fetch_feed(source);
         } else if natural {
             self.drop_audio();
             self.state.status = Status::Paused;
@@ -587,6 +600,72 @@ impl Actor {
             }
             self.save();
         }
+    }
+
+    fn next_index(&mut self, natural: bool) -> Option<usize> {
+        let index = self.queue.index?;
+        if natural && self.state.mode == Mode::RepeatOne {
+            return Some(index);
+        }
+        if let Some(source) = self.feed_source() {
+            return (self.queue.source.as_ref() == Some(&source)
+                && index + 1 < self.queue.items.len())
+            .then_some(index + 1);
+        }
+        match self.state.mode {
+            Mode::Shuffle => {
+                if self.shuffle.is_empty() {
+                    self.shuffle = (0..self.queue.items.len())
+                        .filter(|candidate| *candidate != index)
+                        .collect();
+                    self.shuffle.shuffle(&mut rand::rng());
+                }
+                self.shuffle.last().copied()
+            }
+            Mode::RepeatAll if !self.queue.items.is_empty() => {
+                Some((index + 1) % self.queue.items.len())
+            }
+            _ => (index + 1 < self.queue.items.len()).then_some(index + 1),
+        }
+    }
+
+    fn prefetch_next(&mut self) {
+        if self.state.status != Status::Playing
+            || !self.audio.as_ref().is_some_and(Active::downloaded)
+        {
+            return;
+        }
+        let next = self
+            .next_index(true)
+            .and_then(|index| self.queue.items.get(index))
+            .filter(|next| {
+                self.state
+                    .track
+                    .as_ref()
+                    .is_none_or(|track| track.id != next.id)
+            });
+        let Some(next) = next else {
+            self.upcoming = None;
+            return;
+        };
+        let song = next.id;
+        if self.upcoming.as_ref().is_some_and(|next| next.song == song) {
+            return;
+        }
+        let client = self.netease.clone();
+        let directory = self.directory.clone();
+        let quality = self.storage.settings().quality;
+        let library = self.library.clone();
+        let track = next.clone();
+        self.upcoming = Some(Prefetched {
+            song,
+            buffer: AbortOnDropHandle::new(tokio::spawn(async move {
+                audio::prepare(&client, directory, song, quality).await
+            })),
+            details: AbortOnDropHandle::new(tokio::spawn(async move {
+                library.prefetch_details(&track).await;
+            })),
+        });
     }
 
     fn audio_finished(&mut self, audio::Event::Finished(epoch, result): audio::Event) {
@@ -625,17 +704,41 @@ impl Actor {
     fn cancel_feed(&mut self) {
         self.feed_epoch = self.feed_epoch.wrapping_add(1);
         self.feed_pending = false;
+        if self.waiting_for_feed {
+            self.state.status = Status::Paused;
+        }
         self.waiting_for_feed = false;
     }
 
-    fn prefetch(&mut self) {
-        if self
-            .queue
-            .index
-            .is_some_and(|index| index + 2 >= self.queue.items.len())
-            && let Some(source @ (Source::Fm | Source::Heart)) = &self.queue.source
+    fn feed_source(&self) -> Option<Source> {
+        if self.state.mode == Mode::Heart {
+            Some(Source::Heart)
+        } else if self.queue.source == Some(Source::Fm) {
+            Some(Source::Fm)
+        } else {
+            None
+        }
+    }
+
+    fn retry_feed(&mut self) {
+        if let Some(source) = self.feed_source() {
+            self.state.error = None;
+            if self.waiting_for_feed {
+                self.state.status = Status::Buffering;
+            }
+            self.fetch_feed(source);
+        }
+    }
+
+    fn prefetch_feed(&mut self) {
+        if let Some(source) = self.feed_source()
+            && (self.queue.source.as_ref() != Some(&source)
+                || self
+                    .queue
+                    .index
+                    .is_some_and(|index| index + 2 >= self.queue.items.len()))
         {
-            self.fetch_feed(source.clone());
+            self.fetch_feed(source);
         }
     }
 
@@ -648,17 +751,21 @@ impl Actor {
         let revision = self.feed_epoch;
         let client = self.netease.clone();
         let tx = self.async_tx.clone();
-        let seed = self
-            .state
-            .track
-            .as_ref()
-            .filter(|media| media.kind == MediaKind::Song)
-            .map(|media| media.id);
+        let previous_seed = self.heart_seed;
         tokio::spawn(async move {
             let result = if source == Source::Heart {
-                client.heart(seed).await
+                client
+                    .heart(previous_seed)
+                    .await
+                    .map(|(seed, items)| FeedBatch {
+                        seed: Some(seed),
+                        items,
+                    })
             } else {
-                client.songs(&source).await
+                client
+                    .songs(&source)
+                    .await
+                    .map(|items| FeedBatch { seed: None, items })
             };
             let _ = tx.send(AsyncEvent::Feed(revision, source, result)).await;
         });
@@ -695,6 +802,8 @@ impl Actor {
     fn switch_account(&mut self, id: Option<u64>) {
         self.cancel_feed();
         self.drop_audio();
+        self.upcoming = None;
+        self.heart_seed = None;
         self.seeded = false;
         self.shuffle.clear();
         self.history.clear();
@@ -751,6 +860,23 @@ impl Actor {
                     likes.ids = ids.into_iter().collect();
                 }
             }
+            AsyncEvent::Credits(account, id, items) if account == self.queue.account_id => {
+                let Some(index) = self
+                    .queue
+                    .index
+                    .filter(|&index| self.queue.items[index].id == id)
+                else {
+                    return;
+                };
+                let Some(details) = items.into_iter().find(|item| item.id == id) else {
+                    return;
+                };
+                let track = &mut self.queue.items[index];
+                track.artists = details.artists;
+                track.album_id = details.album_id;
+                self.state.track = Some(track.clone());
+                self.save();
+            }
             AsyncEvent::Feed(revision, source, result) if revision == self.feed_epoch => {
                 self.feed_pending = false;
                 if source == Source::Heart && self.state.mode != Mode::Heart {
@@ -763,19 +889,18 @@ impl Actor {
         self.publish();
     }
 
-    fn accept_feed(&mut self, source: Source, result: Result<Vec<Media>>) {
-        let result = result.and_then(|items| {
+    fn accept_feed(&mut self, source: Source, result: Result<FeedBatch>) {
+        let result = result.and_then(|FeedBatch { seed, items }| {
+            if seed.is_some() {
+                self.heart_seed = seed;
+            }
             let switching = self.queue.source.as_ref() != Some(&source);
             let offset = if switching {
                 self.queue.index.map_or(0, |index| index + 1)
             } else {
                 self.queue.items.len()
             };
-            let start = if switching {
-                offset.saturating_sub(1)
-            } else {
-                offset.saturating_sub(80)
-            };
+            let start = offset.saturating_sub(80);
             let mut seen: HashSet<_> = self.queue.items[start..offset]
                 .iter()
                 .map(|media| media.id)
@@ -809,7 +934,6 @@ impl Actor {
                 self.state.error = Some(error.to_string());
                 if self.waiting_for_feed {
                     self.state.status = Status::Paused;
-                    self.waiting_for_feed = false;
                 }
             }
         }

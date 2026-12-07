@@ -29,7 +29,7 @@ use ringbuf::{
 };
 use stream_download::{
     Settings, StreamDownload,
-    source::{ContentLength, DecodeError, SourceStream},
+    source::{ContentLength, DecodeError, SourceStream, StreamOutcome},
     storage::temp::TempStorageProvider,
 };
 use symphonia::core::{
@@ -39,7 +39,7 @@ use symphonia::core::{
     units::Time,
 };
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
@@ -69,6 +69,19 @@ pub struct Active {
     signal: Arc<Signal>,
 }
 
+pub struct Prefetched {
+    pub song: u64,
+    pub buffer: AbortOnDropHandle<Result<Prepared>>,
+    pub details: AbortOnDropHandle<()>,
+}
+
+pub struct Prepared {
+    file: StreamDownload<TempStorageProvider>,
+    extension: Option<String>,
+    preview: Option<Preview>,
+    downloaded: Arc<OnceLock<bool>>,
+}
+
 pub struct Position {
     pub position_ms: u64,
     pub elapsed_ms: u64,
@@ -83,6 +96,7 @@ struct Signal {
     frames: AtomicU64,
     sample_rate: AtomicU32,
     start: OnceLock<(u64, Option<Preview>)>,
+    downloaded: OnceLock<Arc<OnceLock<bool>>>,
 }
 
 pub struct PlaybackRequest {
@@ -137,6 +151,7 @@ impl Active {
         client: Netease,
         directory: PathBuf,
         events: mpsc::Sender<Event>,
+        prefetched: Option<Prefetched>,
     ) -> Self {
         let signal = Arc::new(Signal {
             cancel: CancellationToken::new(),
@@ -146,10 +161,11 @@ impl Active {
             frames: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
             start: OnceLock::new(),
+            downloaded: OnceLock::new(),
         });
         let worker = signal.clone();
         tokio::spawn(async move {
-            let result = play(&request, client, directory, worker.clone()).await;
+            let result = play(&request, client, directory, worker.clone(), prefetched).await;
             if !worker.cancel.is_cancelled() {
                 let _ = events.send(Event::Finished(request.epoch, result)).await;
             }
@@ -173,6 +189,10 @@ impl Active {
         self.signal.buffering.load(Relaxed)
     }
 
+    pub fn downloaded(&self) -> bool {
+        self.signal.downloaded.get().and_then(|value| value.get()) == Some(&true)
+    }
+
     pub fn pause(&self, paused: bool) {
         self.signal.paused.store(paused, Relaxed);
     }
@@ -188,38 +208,76 @@ impl Drop for Active {
     }
 }
 
+pub async fn prepare(
+    client: &Netease,
+    directory: PathBuf,
+    song: u64,
+    quality: Quality,
+) -> Result<Prepared> {
+    let location = client.media_url(song, quality).await?;
+    let downloaded = Arc::new(OnceLock::new());
+    let source = HttpMedia::create(MediaRequest {
+        url: location.url,
+        transport: client.transport.clone(),
+        downloaded: downloaded.clone(),
+    })
+    .await
+    .map_err(|error| error.0)?;
+    let file = StreamDownload::from_stream(
+        source,
+        TempStorageProvider::new_in(directory),
+        Settings::default()
+            .prefetch_bytes(32 * 1024)
+            .retry_timeout(Duration::from_secs(14)),
+    )
+    .await
+    .map_err(|error| anyhow!("无法缓冲音频：{error}"))?;
+    Ok(Prepared {
+        file,
+        extension: location.extension,
+        preview: location.preview,
+        downloaded,
+    })
+}
+
 async fn play(
     request: &PlaybackRequest,
     client: Netease,
     directory: PathBuf,
     signal: Arc<Signal>,
+    prefetched: Option<Prefetched>,
 ) -> Result<()> {
+    let (buffer, _details) = match prefetched {
+        Some(prefetched) => (Some(prefetched.buffer), Some(prefetched.details)),
+        None => (None, None),
+    };
     let setup = async {
         let selected = request.output_device.clone();
         let device =
             tokio::task::spawn_blocking(move || choose_output(selected.as_deref())).await??;
-        let location = client.media_url(request.song, request.quality).await?;
-        let source = HttpMedia::create(MediaRequest {
-            url: location.url,
-            transport: client.transport.clone(),
-        })
-        .await
-        .map_err(|error| error.0)?;
-        let file = StreamDownload::from_stream(
-            source,
-            TempStorageProvider::new_in(directory),
-            Settings::default()
-                .prefetch_bytes(32 * 1024)
-                .retry_timeout(Duration::from_secs(14)),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("无法缓冲音频：{error}"))?;
-        Ok::<_, anyhow::Error>((device, file, location.extension, location.preview))
+        let prepared = if let Some(buffer) = buffer
+            && let Ok(Ok(prepared)) = buffer.await
+            && prepared.downloaded.get() != Some(&false)
+        {
+            prepared
+        } else {
+            prepare(&client, directory, request.song, request.quality).await?
+        };
+        Ok::<_, anyhow::Error>((device, prepared))
     };
-    let (device, file, extension, preview) = tokio::select! {
+    let (
+        device,
+        Prepared {
+            file,
+            extension,
+            preview,
+            downloaded,
+        },
+    ) = tokio::select! {
         _ = signal.cancel.cancelled() => return Ok(()),
         result = setup => result?,
     };
+    let _ = signal.downloaded.set(downloaded);
     let (position_ms, offset_ms, remaining_ms) = match preview {
         Some(clip) => {
             let position = if (clip.start_ms..clip.end_ms).contains(&request.start_ms) {
@@ -537,6 +595,7 @@ impl MediaSource for LocalBuffer {
 struct MediaRequest {
     url: Url,
     transport: Transport,
+    downloaded: Arc<OnceLock<bool>>,
 }
 
 type DataStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
@@ -706,5 +765,17 @@ impl SourceStream for HttpMedia {
 
     fn supports_seek(&self) -> bool {
         self.ranges
+    }
+
+    async fn on_finish(
+        &mut self,
+        result: io::Result<()>,
+        outcome: StreamOutcome,
+    ) -> io::Result<()> {
+        let _ = self
+            .request
+            .downloaded
+            .set(result.is_ok() && outcome == StreamOutcome::Completed);
+        result
     }
 }
