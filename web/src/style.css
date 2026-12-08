@@ -178,7 +178,6 @@ h1, h2 {
 @media (dynamic-range: high) {
   @supports (background-clip: text) and (dynamic-range-limit: no-limit) {
     :root {
-      /* The BT.2020 PQ white pixel used for dark headings in Nest. */
       --hdr-white: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAIAAADA54+dAAAABGNJQ1AJEAABTSMj/gAAAAtJREFUeJxj+A8GABTyBfukDXxeAAAAAElFTkSuQmCC");
     }
     :root[data-theme="dark"] {
