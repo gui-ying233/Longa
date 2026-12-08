@@ -313,6 +313,8 @@ impl Generation {
             .no_proxy()
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("Longa/", env!("CARGO_PKG_VERSION")));
         if let Some(url) = &proxy {

@@ -206,7 +206,6 @@ h1, h2 {
 h1 {
   font-size: clamp(2rem, 4.6vw, 2.8125rem);
   font-weight: var(--weight-title);
-  line-height: 1.16;
   margin: 0 0 1.35rem;
   inline-size: fit-content;
   max-inline-size: 100%;
@@ -218,7 +217,6 @@ h2 {
   margin: 0 0 .8rem;
   font-size: 1.35rem;
   font-weight: var(--weight-medium);
-  line-height: 1.3;
 }
 p { margin: .7rem 0 0; line-height: 1.55; overflow-wrap: anywhere; }
 .muted, .meta, .secondary { color: var(--dim); }
@@ -264,6 +262,16 @@ p { margin: .7rem 0 0; line-height: 1.55; overflow-wrap: anywhere; }
   object-fit: cover;
   dynamic-range-limit: no-limit;
 }
+.album-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(14rem, 1fr);
+  grid-template-areas: "heading cover" "tracks cover";
+  column-gap: clamp(2rem, 6vw, 6rem);
+}
+.album-head { grid-area: heading; min-width: 0; }
+.album-tracks { grid-area: tracks; min-width: 0; }
+.album-page .cover { position: sticky; inset-block-start: var(--inset); align-self: start; }
+.album-tracks .row.track { grid-template-columns: minmax(0, 1fr) auto; }
 .lyrics {
   --lyric-row: 3.2rem;
   grid-area: lyrics;
@@ -290,7 +298,6 @@ p { margin: .7rem 0 0; line-height: 1.55; overflow-wrap: anywhere; }
   padding: .1rem 0;
   width: 100%;
   block-size: var(--lyric-row);
-  line-height: 1.16;
   font-size: 1.07rem;
   color: var(--ink);
   opacity: .53;
@@ -303,7 +310,7 @@ p { margin: .7rem 0 0; line-height: 1.55; overflow-wrap: anywhere; }
 }
 .lyric-line[aria-current="true"] { color: var(--heading); font-size: 1.15rem; font-weight: var(--weight-medium); opacity: 1; }
 button.lyric-line:hover, button.lyric-line:focus-visible { color: var(--heading); opacity: 1; }
-.lyric-content { display: flex; flex-direction: column; transition: transform var(--interaction-transition); }
+.lyric-content { display: flex; flex: none; flex-direction: column; transition: transform var(--interaction-transition); }
 .lyric-line:has(+ .lyric-line + .lyric-line[aria-current="true"]) > .lyric-content { transform: translateY(.55rem); }
 .lyric-line[aria-current="true"] + .lyric-line + .lyric-line > .lyric-content { transform: translateY(-.55rem); }
 .lyric-text, .translation { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
@@ -437,8 +444,7 @@ button.lyric-line:hover, button.lyric-line:focus-visible { color: var(--heading)
   display: flex;
   align-items: center;
   gap: .5rem;
-  block-size: 1.45rem;
-  line-height: 1.25;
+  min-block-size: 1.45rem;
   margin: 0 0 .15rem;
   color: var(--dim);
   font-size: .8rem;
@@ -585,6 +591,12 @@ input[type="range"]::-moz-range-thumb {
 }
 
 @media (max-width: 680px) {
+  .album-page {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "heading" "cover" "tracks";
+    row-gap: 1rem;
+  }
+  .album-page .cover { position: static; }
   .playing {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto auto;

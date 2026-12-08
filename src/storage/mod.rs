@@ -82,6 +82,14 @@ impl Storage {
         self.root.join("artwork-cache")
     }
 
+    pub fn audio_cache_dir(&self) -> PathBuf {
+        self.root.join("audio-cache")
+    }
+
+    pub fn update_report_path(&self) -> PathBuf {
+        self.root.join("update-report.json")
+    }
+
     pub fn temporary_dir(&self) -> Result<PathBuf> {
         let dir = self.root.join("buffers");
         match fs::remove_dir_all(&dir) {

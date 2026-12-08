@@ -96,7 +96,7 @@ const maxArtworkBytes = 32 * 1024 * 1024
 const maxArtworkEntries = 96
 const attached = new WeakMap<HTMLElement, string | null>()
 
-function loadArtwork(id: string): ArtworkEntry {
+function loadArtwork(id: string, priority?: RequestPriority): ArtworkEntry {
   const cached = artwork.get(id)
   if (cached) {
     artwork.delete(id)
@@ -104,7 +104,7 @@ function loadArtwork(id: string): ArtworkEntry {
     return cached
   }
   const entry: ArtworkEntry = {
-    pending: artworkFile(id).then(blob => ({ url: URL.createObjectURL(blob), size: blob.size })),
+    pending: artworkFile(id, priority).then(blob => ({ url: URL.createObjectURL(blob), size: blob.size })),
     size: 0, loading: 0, cached: true,
   }
   artwork.set(id, entry)
@@ -123,6 +123,17 @@ function loadArtwork(id: string): ArtworkEntry {
     }
   }, () => artwork.delete(id))
   return entry
+}
+
+export function prefetchArtwork(items: { artwork: string | null }[], current: () => boolean): void {
+  const ids = [...new Set(items.flatMap(item => item.artwork ? [item.artwork] : []))]
+  let index = 0
+  const next = async () => {
+    while (current() && index < ids.length) {
+      await loadArtwork(ids[index++]!, 'low').pending.catch(() => undefined)
+    }
+  }
+  for (let worker = 0; worker < 3 && worker < ids.length; worker++) void next()
 }
 
 function releaseArtwork(entry: ArtworkEntry): void {

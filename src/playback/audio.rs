@@ -33,6 +33,7 @@ use stream_download::{
     storage::temp::TempStorageProvider,
 };
 use symphonia::core::{
+    audio::{Channels, Position as ChannelPosition},
     errors::Error as DecodeFailure,
     formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
@@ -47,6 +48,9 @@ use crate::{
     model::{OutputDevice, Preview, Quality},
     network::{Interrupted, Resource, Transport, retryable_status},
 };
+
+use super::cache::{AudioCache, AudioSource};
+use super::resample::{Frame, StereoResampler};
 
 const MAX_MEDIA_BYTES: u64 = 768 * 1024 * 1024;
 
@@ -76,7 +80,8 @@ pub struct Prefetched {
 }
 
 pub struct Prepared {
-    file: StreamDownload<TempStorageProvider>,
+    input: Box<dyn MediaSource>,
+    stop_download: Option<CancellationToken>,
     extension: Option<String>,
     preview: Option<Preview>,
     downloaded: Arc<OnceLock<bool>>,
@@ -146,10 +151,11 @@ fn choose_output(selected: Option<&str>) -> Result<cpal::Device> {
 }
 
 impl Active {
-    pub fn start(
+    pub(super) fn start(
         request: PlaybackRequest,
         client: Netease,
         directory: PathBuf,
+        cache: AudioCache,
         events: mpsc::Sender<Event>,
         prefetched: Option<Prefetched>,
     ) -> Self {
@@ -165,7 +171,15 @@ impl Active {
         });
         let worker = signal.clone();
         tokio::spawn(async move {
-            let result = play(&request, client, directory, worker.clone(), prefetched).await;
+            let result = play(
+                &request,
+                client,
+                directory,
+                cache,
+                worker.clone(),
+                prefetched,
+            )
+            .await;
             if !worker.cancel.is_cancelled() {
                 let _ = events.send(Event::Finished(request.epoch, result)).await;
             }
@@ -208,24 +222,53 @@ impl Drop for Active {
     }
 }
 
-pub async fn prepare(
+pub(super) async fn prepare(
     client: &Netease,
     directory: PathBuf,
+    cache: &AudioCache,
     song: u64,
     quality: Quality,
 ) -> Result<Prepared> {
+    let key = format!("{song}-{}", quality.level());
+    let generation = cache.generation();
+    if let Some(source) = cache.authorized(&key)
+        && let Some(file) = cache.open(&key, &source).await
+        && generation == cache.generation()
+    {
+        return Ok(cached_audio(file, source));
+    }
     let location = client.media_url(song, quality).await?;
+    let metadata = AudioSource {
+        path: location.url.path().to_owned(),
+        extension: location.extension,
+        preview: location.preview,
+    };
+    cache.authorize(&key, generation, &metadata);
+    if let Some(file) = cache.open(&key, &metadata).await
+        && generation == cache.generation()
+    {
+        return Ok(cached_audio(file, metadata));
+    }
+    let buffer_path = Arc::new(OnceLock::new());
     let downloaded = Arc::new(OnceLock::new());
     let source = HttpMedia::create(MediaRequest {
         url: location.url,
         transport: client.transport.clone(),
         downloaded: downloaded.clone(),
+        buffer: buffer_path.clone(),
+        cache: cache.clone(),
+        key,
+        source: metadata.clone(),
     })
     .await
     .map_err(|error| error.0)?;
     let file = StreamDownload::from_stream(
         source,
-        TempStorageProvider::new_in(directory),
+        TempStorageProvider::with_tempfile_builder(move || {
+            let file = tempfile::NamedTempFile::new_in(&directory)?;
+            let _ = buffer_path.set(file.path().to_owned());
+            Ok(file)
+        }),
         Settings::default()
             .prefetch_bytes(32 * 1024)
             .retry_timeout(Duration::from_secs(14)),
@@ -233,17 +276,29 @@ pub async fn prepare(
     .await
     .map_err(|error| anyhow!("无法缓冲音频：{error}"))?;
     Ok(Prepared {
-        file,
-        extension: location.extension,
-        preview: location.preview,
+        stop_download: Some(file.cancellation_token()),
+        input: Box::new(LocalBuffer(file)),
+        extension: metadata.extension,
+        preview: metadata.preview,
         downloaded,
     })
+}
+
+fn cached_audio(file: std::fs::File, source: AudioSource) -> Prepared {
+    Prepared {
+        input: Box::new(file),
+        stop_download: None,
+        extension: source.extension,
+        preview: source.preview,
+        downloaded: Arc::new(OnceLock::from(true)),
+    }
 }
 
 async fn play(
     request: &PlaybackRequest,
     client: Netease,
     directory: PathBuf,
+    cache: AudioCache,
     signal: Arc<Signal>,
     prefetched: Option<Prefetched>,
 ) -> Result<()> {
@@ -261,14 +316,15 @@ async fn play(
         {
             prepared
         } else {
-            prepare(&client, directory, request.song, request.quality).await?
+            prepare(&client, directory, &cache, request.song, request.quality).await?
         };
         Ok::<_, anyhow::Error>((device, prepared))
     };
     let (
         device,
         Prepared {
-            file,
+            input,
+            stop_download,
             extension,
             preview,
             downloaded,
@@ -294,13 +350,12 @@ async fn play(
         None => (request.start_ms, request.start_ms, None),
     };
     let _ = signal.start.set((position_ms, preview));
-    let stop_download = file.cancellation_token();
     let mut worker = tokio::task::spawn_blocking({
         let signal = signal.clone();
         move || {
             decode(
                 &device,
-                file,
+                input,
                 extension.as_deref(),
                 offset_ms,
                 remaining_ms,
@@ -310,7 +365,9 @@ async fn play(
     });
     tokio::select! {
         _ = signal.cancel.cancelled() => {
-            stop_download.cancel();
+            if let Some(stop_download) = stop_download {
+                stop_download.cancel();
+            }
             let _ = worker.await;
             Ok(())
         }
@@ -320,13 +377,13 @@ async fn play(
 
 fn decode(
     device: &cpal::Device,
-    file: StreamDownload<TempStorageProvider>,
+    input: Box<dyn MediaSource>,
     extension: Option<&str>,
     start_ms: u64,
     remaining_ms: Option<u64>,
     signal: &Arc<Signal>,
 ) -> Result<()> {
-    let input = MediaSourceStream::new(Box::new(LocalBuffer(file)), Default::default());
+    let input = MediaSourceStream::new(input, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = extension {
         hint.with_extension(extension);
@@ -364,56 +421,64 @@ fn decode(
 
     let config = device.default_output_config().map_err(output_failure)?;
     let rate = config.sample_rate();
+    ensure!(
+        rate > 0 && config.channels() > 0,
+        "音频设备给出的输出格式无效"
+    );
     let mut remaining =
         remaining_ms.map_or(u64::MAX, |ms| ms.saturating_mul(u64::from(rate)) / 1_000);
     signal.sample_rate.store(rate, Relaxed);
-    let (mut producer, consumer) = HeapRb::<[f32; 2]>::new((rate / 2) as usize).split();
+    let (mut producer, consumer) = HeapRb::<Frame>::new((rate as usize / 4).max(4096)).split();
     let output_error = Arc::new(OnceLock::new());
+    macro_rules! with_sample {
+        ($sample:ty) => {
+            output::<$sample>(
+                device,
+                config.config(),
+                consumer,
+                signal.clone(),
+                output_error.clone(),
+            )
+        };
+    }
     let output = match config.sample_format() {
-        SampleFormat::F32 => output::<f32>(
-            device,
-            config.config(),
-            consumer,
-            signal.clone(),
-            output_error.clone(),
-        ),
-        SampleFormat::I16 => output::<i16>(
-            device,
-            config.config(),
-            consumer,
-            signal.clone(),
-            output_error.clone(),
-        ),
-        SampleFormat::U16 => output::<u16>(
-            device,
-            config.config(),
-            consumer,
-            signal.clone(),
-            output_error.clone(),
-        ),
-        SampleFormat::I32 => output::<i32>(
-            device,
-            config.config(),
-            consumer,
-            signal.clone(),
-            output_error.clone(),
-        ),
-        SampleFormat::F64 => output::<f64>(
-            device,
-            config.config(),
-            consumer,
-            signal.clone(),
-            output_error.clone(),
-        ),
+        SampleFormat::F32 => with_sample!(f32),
+        SampleFormat::F64 => with_sample!(f64),
+        SampleFormat::I8 => with_sample!(i8),
+        SampleFormat::I16 => with_sample!(i16),
+        SampleFormat::I24 => with_sample!(cpal::I24),
+        SampleFormat::I32 => with_sample!(i32),
+        SampleFormat::I64 => with_sample!(i64),
+        SampleFormat::U8 => with_sample!(u8),
+        SampleFormat::U16 => with_sample!(u16),
+        SampleFormat::U24 => with_sample!(cpal::U24),
+        SampleFormat::U32 => with_sample!(u32),
+        SampleFormat::U64 => with_sample!(u64),
         _ => bail!("音频设备的采样格式不受支持"),
     }
     .map_err(output_failure)?;
-    output.play().map_err(output_failure)?;
-
-    let mut samples: Vec<f32> = Vec::new();
-    let mut previous: Option<[f32; 2]> = None;
-    let mut phase = 0.0f64;
+    let mut started = false;
     let mut decoded_any = false;
+    let prefill = (rate / 20) as usize;
+    let mut emit = |frames: &[Frame]| -> Result<bool> {
+        for &frame in frames {
+            if remaining == 0 || !enqueue(&mut producer, frame, signal, &output_error) {
+                return Ok(false);
+            }
+            decoded_any = true;
+            remaining -= 1;
+            if !started && producer.occupied_len() >= prefill {
+                output.play().map_err(output_failure)?;
+                started = true;
+            }
+        }
+        Ok(true)
+    };
+    let mut samples: Vec<f32> = Vec::new();
+    let mut input_rate = 0;
+    let mut resampler: Option<StereoResampler> = None;
+    let mut layout = Channels::None;
+    let mut weights = Vec::new();
     'packets: while !signal.cancel.is_cancelled() && output_error.get().is_none() {
         let Some(packet) = format
             .next_packet()
@@ -434,7 +499,23 @@ fn decode(
         if channels == 0 || spec.rate() == 0 {
             continue;
         }
-        let stride = f64::from(spec.rate()) / f64::from(rate);
+        if input_rate != spec.rate() {
+            if let Some(old) = &mut resampler {
+                while let Some(frames) = old.tail()? {
+                    if !emit(frames)? {
+                        break 'packets;
+                    }
+                }
+            }
+            input_rate = spec.rate();
+            resampler = (input_rate != rate)
+                .then(|| StereoResampler::new(input_rate, rate))
+                .transpose()?;
+        }
+        if &layout != spec.channels() {
+            layout = spec.channels().clone();
+            weights = stereo_weights(&layout);
+        }
         samples.clear();
         buffer.copy_to_vec_interleaved(&mut samples);
         let frames = samples.len() / channels;
@@ -452,29 +533,36 @@ fn decode(
         }
         skip = None;
         for sample in samples.chunks_exact(channels).skip(discard) {
-            let next = [sample[0], *sample.get(1).unwrap_or(&sample[0])];
-            let last = previous.replace(next).unwrap_or(next);
-            while phase < 1.0 {
-                if remaining == 0 {
-                    break 'packets;
-                }
-                let fraction = phase as f32;
-                let frame = [
-                    last[0] + (next[0] - last[0]) * fraction,
-                    last[1] + (next[1] - last[1]) * fraction,
-                ];
-                if !enqueue(&mut producer, frame, signal, &output_error) {
-                    break;
-                }
-                decoded_any = true;
-                remaining -= 1;
-                phase += stride;
+            let frame = if weights.is_empty() {
+                [sample[0], *sample.get(1).unwrap_or(&sample[0])]
+            } else {
+                sample
+                    .iter()
+                    .zip(&weights)
+                    .fold([0.0; 2], |[left, right], (sample, [wl, wr])| {
+                        [left + sample * wl, right + sample * wr]
+                    })
+            };
+            let frame = frame.map(|sample| if sample.is_finite() { sample } else { 0.0 });
+            let frames = if let Some(resampler) = &mut resampler {
+                resampler.push(frame)?
+            } else {
+                std::slice::from_ref(&frame)
+            };
+            if !emit(frames)? || signal.cancel.is_cancelled() || output_error.get().is_some() {
+                break 'packets;
             }
-            if signal.cancel.is_cancelled() || output_error.get().is_some() {
+        }
+    }
+    if let Some(resampler) = &mut resampler {
+        while let Some(frames) = resampler.tail()? {
+            if !emit(frames)? {
                 break;
             }
-            phase -= 1.0;
         }
+    }
+    if decoded_any && !started && !signal.cancel.is_cancelled() {
+        output.play().map_err(output_failure)?;
     }
     while !producer.is_empty() && !signal.cancel.is_cancelled() && output_error.get().is_none() {
         std::thread::sleep(Duration::from_millis(12));
@@ -487,6 +575,48 @@ fn decode(
         "音源中没有可播放的音频"
     );
     Ok(())
+}
+
+fn stereo_weights(channels: &Channels) -> Vec<Frame> {
+    let Channels::Positioned(positions) = channels else {
+        return Vec::new();
+    };
+    if channels.count() <= 2 {
+        return Vec::new();
+    }
+    let down = std::f32::consts::FRAC_1_SQRT_2;
+    let mut weights: Vec<_> = positions
+        .iter()
+        .map(|position| match position {
+            ChannelPosition::FRONT_LEFT => [1.0, 0.0],
+            ChannelPosition::FRONT_RIGHT => [0.0, 1.0],
+            ChannelPosition::LFE1 | ChannelPosition::LFE2 => [0.0, 0.0],
+            ChannelPosition::REAR_LEFT
+            | ChannelPosition::SIDE_LEFT
+            | ChannelPosition::FRONT_LEFT_CENTER
+            | ChannelPosition::TOP_FRONT_LEFT
+            | ChannelPosition::TOP_REAR_LEFT
+            | ChannelPosition::TOP_SIDE_LEFT
+            | ChannelPosition::BOTTOM_FRONT_LEFT
+            | ChannelPosition::FRONT_LEFT_WIDE => [down, 0.0],
+            ChannelPosition::REAR_RIGHT
+            | ChannelPosition::SIDE_RIGHT
+            | ChannelPosition::FRONT_RIGHT_CENTER
+            | ChannelPosition::TOP_FRONT_RIGHT
+            | ChannelPosition::TOP_REAR_RIGHT
+            | ChannelPosition::TOP_SIDE_RIGHT
+            | ChannelPosition::BOTTOM_FRONT_RIGHT
+            | ChannelPosition::FRONT_RIGHT_WIDE => [0.0, down],
+            _ => [down, down],
+        })
+        .collect();
+    let left = weights.iter().map(|entry| entry[0]).sum::<f32>();
+    let right = weights.iter().map(|entry| entry[1]).sum::<f32>();
+    let headroom = left.max(right).max(1.0);
+    for entry in &mut weights {
+        *entry = entry.map(|weight| weight / headroom);
+    }
+    weights
 }
 
 fn decoder_failure(error: DecodeFailure, message: &'static str) -> anyhow::Error {
@@ -536,29 +666,40 @@ fn output<T: SizedSample + FromSample<f32>>(
     failed: Arc<OnceLock<cpal::Error>>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = usize::from(config.channels);
+    let mut frames = [[0.0; 2]; 128];
     device.build_output_stream(
         config,
         move |samples: &mut [T], _| {
             let volume = f32::from_bits(signal.volume.load(Relaxed));
             let paused = signal.paused.load(Relaxed) || signal.cancel.is_cancelled();
-            let mut frames = 0;
-            for output in samples.chunks_mut(channels) {
-                let input = if paused { None } else { buffer.try_pop() };
-                if let Some([left, right]) = input {
-                    frames += 1;
+            let silence = T::from_sample(0.0);
+            if paused {
+                samples.fill(silence);
+                signal.buffering.store(false, Relaxed);
+                return;
+            }
+            let convert =
+                |sample: f32| T::from_sample((sample * volume).clamp(-1.0, 1.0 - f32::EPSILON));
+            let mut played = 0;
+            for block in samples.chunks_mut(channels * frames.len()) {
+                let read = buffer.pop_slice(&mut frames[..block.len() / channels]);
+                played += read;
+                block[read * channels..].fill(silence);
+                for (output, &[left, right]) in block[..read * channels]
+                    .chunks_exact_mut(channels)
+                    .zip(&frames[..read])
+                {
                     if channels == 1 {
-                        output[0] = T::from_sample((left + right) * 0.5 * volume);
-                    } else {
-                        output[0] = T::from_sample(left * volume);
-                        output[1] = T::from_sample(right * volume);
-                        output[2..].fill(T::from_sample(0.0));
+                        output[0] = convert((left + right) * 0.5);
+                        continue;
                     }
-                } else {
-                    output.fill(T::from_sample(0.0));
+                    output[0] = convert(left);
+                    output[1] = convert(right);
+                    output[2..].fill(silence);
                 }
             }
-            signal.frames.fetch_add(frames, Relaxed);
-            signal.buffering.store(frames == 0 && !paused, Relaxed);
+            signal.frames.fetch_add(played as u64, Relaxed);
+            signal.buffering.store(played == 0, Relaxed);
         },
         move |error| {
             if !matches!(
@@ -596,6 +737,10 @@ struct MediaRequest {
     url: Url,
     transport: Transport,
     downloaded: Arc<OnceLock<bool>>,
+    buffer: Arc<OnceLock<PathBuf>>,
+    cache: AudioCache,
+    key: String,
+    source: AudioSource,
 }
 
 type DataStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
@@ -772,10 +917,14 @@ impl SourceStream for HttpMedia {
         result: io::Result<()>,
         outcome: StreamOutcome,
     ) -> io::Result<()> {
-        let _ = self
-            .request
-            .downloaded
-            .set(result.is_ok() && outcome == StreamOutcome::Completed);
+        let complete = result.is_ok() && outcome == StreamOutcome::Completed;
+        if complete && let Some(path) = self.request.buffer.get() {
+            self.request
+                .cache
+                .save(&self.request.key, &self.request.source, path)
+                .await;
+        }
+        let _ = self.request.downloaded.set(complete);
         result
     }
 }

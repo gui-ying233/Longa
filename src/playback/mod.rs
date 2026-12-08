@@ -11,6 +11,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 pub mod audio;
+mod cache;
+mod resample;
 
 use crate::{
     library::{
@@ -23,6 +25,7 @@ use crate::{
 };
 
 use self::audio::{Active, PlaybackRequest, Prefetched};
+use self::cache::AudioCache;
 
 pub enum Action {
     Play(Source, Arc<Vec<Media>>, usize),
@@ -100,11 +103,13 @@ impl Player {
         let (audio_tx, receive_audio) = mpsc::channel(16);
         let (async_tx, receive_async) = mpsc::channel(16);
         let likes = Arc::new(std::sync::Mutex::new(LikeState::default()));
+        let audio_cache = AudioCache::new(storage.audio_cache_dir());
         let actor = Actor {
             storage,
             netease,
             library,
             directory,
+            audio_cache,
             queue,
             state,
             publish,
@@ -168,6 +173,7 @@ struct Actor {
     netease: Netease,
     library: Library,
     directory: PathBuf,
+    audio_cache: AudioCache,
     queue: SavedPlayback,
     state: Playback,
     publish: watch::Sender<Playback>,
@@ -208,6 +214,7 @@ impl Actor {
                 Some((command, reply)) = commands.recv() => {
                     let quit = matches!(command, Action::Quit);
                     let result = self.apply(command);
+                    let quit = quit && result.is_ok();
                     self.publish();
                     let _ = reply.send(result);
                     if quit { return; }
@@ -216,6 +223,7 @@ impl Actor {
                 Some(event) = async_events.recv() => self.resolve(event),
                 Ok(()) = account.changed() => {
                     let id = *account.borrow_and_update();
+                    self.audio_cache.reset_access();
                     if self.queue.account_id != id {
                         self.switch_account(id);
                     }
@@ -258,7 +266,7 @@ impl Actor {
                 if self.state.mode == Mode::Heart {
                     self.set_mode(Mode::Order)?;
                 }
-                self.queue.items = items.as_ref().clone();
+                self.queue.items = items;
                 self.queue.source = Some(source);
                 self.queue.index = None;
                 self.shuffle.clear();
@@ -395,8 +403,8 @@ impl Actor {
             }
             Action::Quit => {
                 self.read_clock();
+                self.persist()?;
                 self.drop_audio();
-                self.save();
             }
         }
         Ok(())
@@ -477,6 +485,7 @@ impl Actor {
             },
             self.netease.clone(),
             self.directory.clone(),
+            self.audio_cache.clone(),
             self.audio_tx.clone(),
             prefetched,
         ));
@@ -654,13 +663,14 @@ impl Actor {
         }
         let client = self.netease.clone();
         let directory = self.directory.clone();
+        let cache = self.audio_cache.clone();
         let quality = self.storage.settings().quality;
         let library = self.library.clone();
         let track = next.clone();
         self.upcoming = Some(Prefetched {
             song,
             buffer: AbortOnDropHandle::new(tokio::spawn(async move {
-                audio::prepare(&client, directory, song, quality).await
+                audio::prepare(&client, directory, &cache, song, quality).await
             })),
             details: AbortOnDropHandle::new(tokio::spawn(async move {
                 library.prefetch_details(&track).await;
@@ -832,7 +842,7 @@ impl Actor {
             AsyncEvent::Seed(id, Ok(Some(track)))
                 if id == self.queue.account_id && self.state.track.is_none() =>
             {
-                self.queue.items = vec![track];
+                self.queue.items = Arc::new(vec![track]);
                 self.queue.source = Some(Source::Likes);
                 self.select(0, false, false);
                 self.seeded = true;
@@ -848,7 +858,7 @@ impl Actor {
                 if let Some(track) = &self.state.track
                     && let Some(index) = items.iter().position(|candidate| candidate.id == track.id)
                 {
-                    self.queue.items = items.as_ref().clone();
+                    self.queue.items = items;
                     self.queue.index = Some(index);
                     self.save();
                 }
@@ -871,7 +881,7 @@ impl Actor {
                 let Some(details) = items.into_iter().find(|item| item.id == id) else {
                     return;
                 };
-                let track = &mut self.queue.items[index];
+                let track = &mut Arc::make_mut(&mut self.queue.items)[index];
                 track.artists = details.artists;
                 track.album_id = details.album_id;
                 self.state.track = Some(track.clone());
@@ -914,8 +924,9 @@ impl Actor {
             }
             self.queue.source = Some(source);
             self.seeded = false;
-            self.queue.items.truncate(offset);
-            self.queue.items.extend(items);
+            let queue = Arc::make_mut(&mut self.queue.items);
+            queue.truncate(offset);
+            queue.extend(items);
             Ok(())
         });
         match result {
@@ -952,11 +963,16 @@ impl Actor {
     }
 
     fn save(&mut self) {
-        self.queue.position_ms = self.state.position_ms;
-        self.queue.preview = self.state.preview;
-        if let Err(error) = self.storage.save_playback(&self.queue) {
+        if let Err(error) = self.persist() {
             eprintln!("Longa: {error:#}");
         }
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.queue.position_ms = self.state.position_ms;
+        self.queue.preview = self.state.preview;
+        self.storage.save_playback(&self.queue)?;
         self.last_saved = Instant::now();
+        Ok(())
     }
 }

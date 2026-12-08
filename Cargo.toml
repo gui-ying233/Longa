@@ -1,6 +1,6 @@
 [package]
 name = "longa"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 
 [dependencies]
@@ -24,6 +24,7 @@ qrcode = { version = "0.15", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "form", "socks", "stream", "gzip", "brotli", "deflate", "zstd"] }
 ringbuf = "0.6"
+rubato = { version = "5", default-features = false }
 rust-embed = { version = "8", features = ["debug-embed"] }
 semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -34,15 +35,16 @@ stream-download = { version = "0.25", default-features = false, features = ["tem
 symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tao = "0.38"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "macros", "net", "sync", "time", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tray-icon = "0.28"
 url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSAppleEventDescriptor", "NSBundle", "NSDate", "NSError", "NSObject", "NSString", "NSURL", "objc2-core-services"] }
@@ -51,8 +53,12 @@ security-framework = "3"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security_Credentials", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security_Credentials", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

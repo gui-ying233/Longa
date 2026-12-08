@@ -7,7 +7,7 @@ import {
 import { accountPage, settingsPage } from './settings'
 import { shortcutFor } from './shortcuts'
 import { lyricsView, prefetchLyrics, rememberLyrics } from './lyrics'
-import { button, cover, el, errorText, glyph, iconButton, link, listCovers, message, page, time, type Glyph } from './ui'
+import { button, cover, el, errorText, glyph, iconButton, link, listCovers, message, page, prefetchArtwork, time, type Glyph } from './ui'
 
 const main = document.querySelector<HTMLElement>('#view')!
 const header = document.querySelector<HTMLElement>('.top')!
@@ -632,6 +632,10 @@ function searchPage(signal: AbortSignal): HTMLElement {
   if (kind === 'songs') watchRows(list)
   let next: number | null = 0
   let loading = false
+  const pages = prefetchPages(signal, offset => {
+    const search = new URLSearchParams({ q: query, kind, offset: String(offset) })
+    return api<Pick<ResultPage<Track | Collection>, 'items' | 'next'>>('/search?' + search, undefined, signal)
+  })
   const watchEnd = watchListEnd(list, signal, () => { void load() })
   retry.addEventListener('click', () => { void load() })
 
@@ -642,9 +646,8 @@ function searchPage(signal: AbortSignal): HTMLElement {
     list.setAttribute('aria-busy', 'true')
     retry.hidden = true
     status.textContent = ''
-    const search = new URLSearchParams({ q: query, kind, offset: String(next) })
     try {
-      const result = await api<Pick<ResultPage<Track | Collection>, 'items' | 'next'>>('/search?' + search, undefined, signal)
+      const result = await pages.read(next)
       if (signal.aborted) return
       for (const entry of result.items) {
         if (ids.has(entry.id)) continue
@@ -658,6 +661,7 @@ function searchPage(signal: AbortSignal): HTMLElement {
       if (!list.childElementCount) status.textContent = '没有找到相关结果'
       if (kind === 'songs') currentListView?.(playback)
       next = result.next
+      pages.prefetch(next)
     } catch (error) {
       if (signal.aborted) return
       status.textContent = errorText(error)
@@ -671,6 +675,38 @@ function searchPage(signal: AbortSignal): HTMLElement {
 
   void load()
   return pane
+}
+
+function prefetchPages<T extends { items: { artwork: string | null }[] }>(
+  signal: AbortSignal, request: (offset: number, force?: boolean) => Promise<T>,
+  withArtwork = true,
+): { prefetch(offset: number | null): void; read(offset: number, force?: boolean): Promise<T> } {
+  let pending: { offset: number; result: Promise<T | undefined> } | undefined
+  return {
+    prefetch(offset) {
+      if (offset === null || signal.aborted) {
+        pending = undefined
+        return
+      }
+      if (pending?.offset === offset) return
+      const result = request(offset).then(page => {
+        const current = () => !signal.aborted && pending?.result === result
+        if (withArtwork && current()) prefetchArtwork(page.items, current)
+        return page
+      }, () => undefined)
+      pending = { offset, result }
+    },
+    async read(offset, force) {
+      if (pending?.offset === offset) {
+        if (force) pending = undefined
+        else {
+          const page = await pending.result
+          if (page) return page
+        }
+      }
+      return request(offset, force)
+    },
+  }
 }
 
 function watchListEnd(list: HTMLElement, signal: AbortSignal, load: () => void): (enabled: boolean) => void {
@@ -694,12 +730,15 @@ function watchRows(list: HTMLElement): void {
 }
 
 function songRow(
-  track: Track, showCover: typeof cover, play: () => Promise<boolean>, status: HTMLElement,
+  track: Track, showCover: typeof cover | undefined, play: () => Promise<boolean>, status: HTMLElement,
 ): HTMLElement {
   const item = el('li', 'row track')
   const action = button(track.title, 'row-title row-play')
-  const art = el('span', 'thumb')
-  showCover(art, track.artwork)
+  if (showCover) {
+    const art = el('span', 'thumb')
+    showCover(art, track.artwork)
+    item.append(art)
+  }
   const details = el('span', 'row-main')
   details.append(action)
   const credits = trackCredits(track, true)
@@ -708,7 +747,7 @@ function songRow(
     secondary.append(...credits)
     details.append(secondary)
   }
-  item.append(art, details, el('span', 'row-time', time(track.duration_ms)))
+  item.append(details, el('span', 'row-time', time(track.duration_ms)))
   action.dataset.row = trackKey(track)
   item.addEventListener('click', event => {
     if (action.disabled || (event.target as Element).closest('a')) return
@@ -724,18 +763,37 @@ function songList(
   back?: { href: string; text: string },
 ): HTMLElement {
   const pane = page(title, back)
+  const album = source === 'album'
+  const artwork = album ? el('figure', 'cover') : undefined
+  const content = album ? el('div', 'album-tracks') : pane
+  if (artwork) {
+    const head = el('div', 'album-head')
+    head.append(...pane.children)
+    pane.classList.add('wide', 'album-page')
+    pane.append(head, artwork, content)
+  }
   const actionState = message()
   const list = el('ul', 'list')
-  const showCover = listCovers(main, signal)
+  const showCover = album ? undefined : listCovers(main, signal)
   list.setAttribute('aria-label', title)
   watchRows(list)
   let through = 0
   const row = (track: Track) => songRow(track, showCover, () =>
     control({ type: 'play', source, id, track: track.id, through: source === 'artist' ? through : undefined }, actionState), actionState)
-  pane.append(actionState, list)
-  paged(pane, list, source, id, signal, row, '这里还没有曲目', offset => {
+  content.append(actionState, list)
+  paged(content, list, source, id, signal, row, '这里还没有曲目', (offset, first) => {
     through = offset
     currentListView?.(playback)
+    if (artwork) {
+      const track = first.find(item => item.album_id === id && item.artwork) ?? first.find(item => item.artwork)
+      if (track) {
+        cover(artwork, track.artwork)
+        if (title === '专辑' && track.album) {
+          pane.querySelector('h1')!.textContent = track.album
+          document.title = track.album + ' · Longa'
+        }
+      }
+    }
   })
   return pane
 }
@@ -786,9 +844,10 @@ function catalog(
   return pane
 }
 
-function paged<T>(
+function paged<T extends { artwork: string | null }>(
   pane: HTMLElement, list: HTMLElement, source: string, id: string | undefined,
-  signal: AbortSignal, row: (item: T) => HTMLElement, empty: string, after?: (lastOffset: number) => void,
+  signal: AbortSignal, row: (item: T) => HTMLElement, empty: string,
+  after?: (lastOffset: number, firstItems: T[]) => void,
 ): void {
   const status = message()
   const actions = el('div', 'load-more')
@@ -803,6 +862,7 @@ function paged<T>(
   let loading = false
   let failedOffset: number | undefined
   let nextOffset: number | null = 0
+  const nextPage = prefetchPages(signal, request, source !== 'album')
   const watchEnd = watchListEnd(list, signal, () => { if (nextOffset !== null) void load(nextOffset) })
   retry.addEventListener('click', () => {
     if (failedOffset === undefined) void refresh(true)
@@ -823,6 +883,7 @@ function paged<T>(
     const failed = [...pages.values()].some(page => page.refresh_error)
     status.textContent = error || (failed ? '暂时无法刷新曲库' : !available && !loading && !refreshing ? empty : '')
     retry.hidden = !failed && !error
+    if (available && !error) nextPage.prefetch(nextOffset)
     watchEnd(!loading && !error && nextOffset !== null)
   }
 
@@ -836,7 +897,7 @@ function paged<T>(
     nextOffset = last.next
     if (append) {
       list.append(...result.items.map(row))
-      after?.(offset)
+      after?.(offset, pages.get(offsets[0]!)!.items)
     } else if (prior?.revision !== result.revision) {
       const position = main.scrollTop
       const focused = list.contains(document.activeElement)
@@ -846,7 +907,7 @@ function paged<T>(
       if (focused) {
         list.querySelector<HTMLElement>('[data-row="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true })
       }
-      after?.(offsets.at(-1)!)
+      after?.(offsets.at(-1)!, pages.get(offsets[0]!)!.items)
     }
     if (result.refreshing && !polling.has(offset)) {
       polling.add(offset)
@@ -891,11 +952,11 @@ function paged<T>(
     watchEnd(false)
     list.setAttribute('aria-busy', 'true')
     try {
-      let batch = await request(offset, force)
+      let batch = await nextPage.read(offset, force)
       while (batch.items.length === 0 && batch.next !== null && !signal.aborted) {
         if (batch.refreshing) install(offset, batch)
         offset = batch.next
-        batch = await request(offset, force)
+        batch = await nextPage.read(offset, force)
       }
       install(offset, batch)
     } catch (cause) {
@@ -936,9 +997,7 @@ function listen(): void {
       } catch (error) {
         if (signal.aborted) return
         if (error instanceof ApiError && error.status === 401) {
-          paired = false
-          update(playback)
-          render()
+          location.reload()
           return
         }
       }

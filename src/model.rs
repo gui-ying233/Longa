@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -217,7 +217,7 @@ pub struct Preview {
 pub struct SavedPlayback {
     pub account_id: Option<u64>,
     pub source: Option<Source>,
-    pub items: Vec<Media>,
+    pub items: Arc<Vec<Media>>,
     pub index: Option<usize>,
     pub position_ms: u64,
     pub preview: Option<Preview>,

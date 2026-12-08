@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority},
     middleware::{self, Next},
@@ -22,8 +22,9 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::WatchStream;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use url::Url;
 
 use crate::{
@@ -37,7 +38,7 @@ use crate::{
     },
     model::{
         Artist, Collection, DEFAULT_PORT, Media, MediaKind, OutputDevice, Playback, ProxyMode,
-        ProxySettings, Quality, Settings, Shortcut, Shortcuts, Source, Theme,
+        ProxySettings, Quality, Settings, Shortcut, Shortcuts, Source, Status, Theme,
     },
     network::{Resource, Transport},
     playback::{Action, Player, audio},
@@ -63,6 +64,7 @@ pub struct Web {
     routes: Arc<Mutex<Sessions>>,
     settings_gate: Arc<tokio::sync::Mutex<()>>,
     update: Arc<Mutex<Option<UpdateAsset>>>,
+    update_progress: Arc<Mutex<UpdateProgress>>,
     desktop: Desktop,
     quit: Arc<dyn Fn() + Send + Sync>,
 }
@@ -169,6 +171,7 @@ impl Web {
             routes: Default::default(),
             settings_gate: Default::default(),
             update: Default::default(),
+            update_progress: Default::default(),
             desktop,
             quit: Arc::new(quit),
         }
@@ -255,7 +258,8 @@ impl Web {
             .route("/shortcuts/trigger", post(trigger_shortcut))
             .route("/settings/reset", post(reset))
             .route("/settings/restart", post(restart))
-            .route("/settings/update", get(check_update))
+            .route("/settings/update", get(check_update).post(begin_update))
+            .route("/settings/update/progress", get(update_progress))
             .route("/settings/download", get(download_update))
             .route("/quit", post(quit))
             .route_layer(middleware::from_fn_with_state(self.clone(), authorized));
@@ -1256,6 +1260,9 @@ async fn restart(State(web): State<Web>) -> WebResult<Json<Value>> {
 }
 
 async fn quit(State(web): State<Web>) -> WebResult<Json<Value>> {
+    if web.update_progress.lock().unwrap().running() {
+        return Err(WebError(StatusCode::CONFLICT, "正在更新 Longa".into()));
+    }
     web.player.command(Action::Quit).await?;
     let quit = web.quit.clone();
     tokio::spawn(async move {
@@ -1268,8 +1275,31 @@ async fn quit(State(web): State<Web>) -> WebResult<Json<Value>> {
 #[derive(Clone)]
 struct UpdateAsset {
     name: String,
+    version: String,
     url: Url,
     digest: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum UpdateProgress {
+    #[default]
+    Idle,
+    Downloading,
+    Preparing,
+    Restarting,
+    Updated {
+        version: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl UpdateProgress {
+    fn running(&self) -> bool {
+        matches!(self, Self::Downloading | Self::Preparing | Self::Restarting)
+    }
 }
 
 async fn check_update(State(web): State<Web>) -> WebResult<Json<Value>> {
@@ -1314,6 +1344,7 @@ async fn check_update(State(web): State<Web>) -> WebResult<Json<Value>> {
         .and_then(|asset| {
             Some(UpdateAsset {
                 name,
+                version: version.to_string(),
                 url: Url::parse(asset["browser_download_url"].as_str()?).ok()?,
                 digest: asset["digest"]
                     .as_str()
@@ -1328,17 +1359,108 @@ async fn check_update(State(web): State<Web>) -> WebResult<Json<Value>> {
     ))
 }
 
-async fn download_update(State(web): State<Web>) -> WebResult<Response> {
-    let asset = web
-        .update
+fn available_update(web: &Web) -> WebResult<UpdateAsset> {
+    web.update
         .lock()
         .unwrap()
         .clone()
-        .ok_or_else(|| WebError(StatusCode::NOT_FOUND, "请先检查更新".into()))?;
-    let reply = web
+        .ok_or_else(|| WebError(StatusCode::NOT_FOUND, "请先检查更新".into()))
+}
+
+async fn begin_update(State(web): State<Web>) -> WebResult<(StatusCode, Json<UpdateProgress>)> {
+    let asset = available_update(&web)?;
+    if !asset.digest.as_ref().is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err(WebError(
+            StatusCode::BAD_GATEWAY,
+            "发布缺少可验证的 SHA-256 校验值".into(),
+        ));
+    }
+    {
+        let mut progress = web.update_progress.lock().unwrap();
+        if progress.running() {
+            return Ok((StatusCode::ACCEPTED, Json(progress.clone())));
+        }
+        *progress = UpdateProgress::Downloading;
+    }
+    tokio::spawn(async move {
+        if let Err(error) = apply_update(&web, asset).await {
+            *web.update_progress.lock().unwrap() = UpdateProgress::Failed { error: error.1 };
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(UpdateProgress::Downloading)))
+}
+
+async fn apply_update(web: &Web, asset: UpdateAsset) -> WebResult<()> {
+    let executable = tokio::task::spawn_blocking(desktop::update::installed_executable)
+        .await
+        .context("无法确认 Longa 的安装位置")??;
+    let report = web.storage.update_report_path();
+    match std::fs::remove_file(&report) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => {
+            return Err(anyhow::Error::from(error)
+                .context("无法清除旧的更新记录")
+                .into());
+        }
+    }
+    let package = verified_update(web, &asset).await?;
+    *web.update_progress.lock().unwrap() = UpdateProgress::Preparing;
+    let player = web.player.clone();
+    let port = web.active.lock().unwrap().port;
+    let helper = tokio::task::spawn_blocking(move || {
+        desktop::update::launch(
+            executable,
+            package.path(),
+            report,
+            asset.version,
+            port,
+            move || {
+                let state = player.snapshot();
+                (
+                    matches!(
+                        state.status,
+                        Status::Playing | Status::Buffering | Status::Recovering
+                    ),
+                    state.muted,
+                )
+            },
+        )
+    })
+    .await
+    .context("无法准备安装包")??;
+    web.player.command(Action::Quit).await?;
+    helper.detach();
+    *web.update_progress.lock().unwrap() = UpdateProgress::Restarting;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (web.quit)();
+    Ok(())
+}
+
+async fn update_progress(State(web): State<Web>) -> Json<UpdateProgress> {
+    let progress = web.update_progress.lock().unwrap().clone();
+    if matches!(progress, UpdateProgress::Idle)
+        && let Some(report) = desktop::update::report(&web.storage.update_report_path())
+    {
+        if let Some(error) = report.error {
+            return Json(UpdateProgress::Failed { error });
+        }
+        if report.version == env!("CARGO_PKG_VERSION") {
+            return Json(UpdateProgress::Updated {
+                version: report.version,
+            });
+        }
+    }
+    Json(progress)
+}
+
+async fn verified_update(web: &Web, asset: &UpdateAsset) -> WebResult<tempfile::NamedTempFile> {
+    let mut reply = web
         .netease
         .transport
-        .get(Resource::Release, asset.url, HeaderMap::new())
+        .get(Resource::Release, asset.url.clone(), HeaderMap::new())
         .await?;
     if !reply.response.status().is_success() {
         return Err(WebError(
@@ -1346,19 +1468,60 @@ async fn download_update(State(web): State<Web>) -> WebResult<Response> {
             "无法下载更新安装包".into(),
         ));
     }
-    let bytes = reply.bytes(192 * 1024 * 1024).await?;
-    if let Some(expected) = asset.digest
-        && hex::encode(Sha256::digest(&bytes)) != expected
+    let package = tempfile::Builder::new()
+        .suffix(if cfg!(windows) { ".exe" } else { ".dmg" })
+        .tempfile()
+        .context("无法创建更新文件")?;
+    let mut file = tokio::fs::File::from_std(package.reopen().context("无法打开更新文件")?);
+    let cancellation = reply.cancellation.clone();
+    let transfer = async {
+        let mut digest = Sha256::new();
+        let mut count = 0;
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(30), reply.response.chunk())
+                .await
+                .context("等待更新下载超时")?
+                .map_err(|error| error.without_url())
+                .context("更新下载中断")?;
+            let Some(chunk) = chunk else { break };
+            count += chunk.len();
+            if count > 192 * 1024 * 1024 {
+                bail!("更新文件过大");
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk).await.context("无法保存更新文件")?;
+        }
+        file.flush().await.context("无法保存更新文件")?;
+        Ok::<_, anyhow::Error>(hex::encode(digest.finalize()))
+    };
+    let digest = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(WebError(StatusCode::CONFLICT, "下载时网络设置已更改".into())),
+        result = transfer => result?,
+    };
+    if let Some(expected) = &asset.digest
+        && !digest.eq_ignore_ascii_case(expected)
     {
         return Err(WebError(StatusCode::BAD_GATEWAY, "更新文件校验失败".into()));
     }
+    Ok(package)
+}
+
+async fn download_update(State(web): State<Web>) -> WebResult<Response> {
+    let asset = available_update(&web)?;
+    let package = verified_update(&web, &asset).await?;
+    let file = tokio::fs::File::from_std(package.reopen().context("无法打开更新文件")?);
+    let stream = ReaderStream::new(file).map(move |chunk| {
+        let _package = &package;
+        chunk
+    });
     let disposition = format!("attachment; filename=\"{}\"", asset.name);
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
             (header::CONTENT_DISPOSITION, disposition),
         ],
-        bytes,
+        Body::from_stream(stream),
     )
         .into_response())
 }

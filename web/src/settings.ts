@@ -1,4 +1,4 @@
-import { api, file, moveToPort, type DesktopStatus, type OutputDevice, type Profile, type QrState, type Settings } from './api'
+import { api, ApiError, moveToPort, type DesktopStatus, type OutputDevice, type Profile, type QrState, type Settings } from './api'
 import { shortcutsPage } from './shortcuts'
 import { button, el, errorText, glyph, link, message, page } from './ui'
 
@@ -248,6 +248,11 @@ function desktopToggle(text: string, checked: boolean): { label: HTMLLabelElemen
   return { label, input }
 }
 
+type UpdateProgress =
+  | { status: 'idle' | 'downloading' | 'preparing' | 'restarting' }
+  | { status: 'updated'; version: string }
+  | { status: 'failed'; error: string }
+
 function appPage(context: PreferencesContext): HTMLElement {
   const pane = page('应用', backToSettings)
   const updates = section('更新')
@@ -258,6 +263,49 @@ function appPage(context: PreferencesContext): HTMLElement {
   const checkActions = el('div', 'action-line')
   checkActions.append(check)
   updates.append(version, checkActions, checkState, downloads)
+  let checkingProgress = false
+  function updateFailed(error: string): void {
+    checkState.textContent = error
+    if (downloads.querySelector('a')) return
+    const releases = link('https://github.com/gui-ying233/Longa/releases', '查看发布', 'text-button')
+    releases.target = '_blank'
+    releases.rel = 'noreferrer'
+    downloads.append(releases)
+  }
+  async function watchUpdate(progress: UpdateProgress): Promise<void> {
+    if (checkingProgress) return
+    checkingProgress = true
+    try {
+      while (!context.signal.aborted) {
+        if (progress.status === 'idle') return
+        if (progress.status === 'failed') { updateFailed(progress.error); return }
+        if (progress.status === 'updated') {
+          checkState.textContent = '已更新到 ' + progress.version
+          downloads.replaceChildren()
+          return
+        }
+        check.disabled = true
+        checkState.textContent = progress.status === 'downloading' ? '正在下载更新…'
+          : progress.status === 'preparing' ? '正在验证并准备安装…' : '正在安装并重启…'
+        await new Promise(resolve => window.setTimeout(resolve, 700))
+        if (context.signal.aborted) return
+        try {
+          progress = await api<UpdateProgress>('/settings/update/progress', undefined, context.signal)
+        } catch (error) {
+          if (error instanceof ApiError && !context.signal.aborted) {
+            if (error.status === 401) return
+            updateFailed(error.message)
+            return
+          }
+        }
+      }
+    } finally {
+      checkingProgress = false
+      check.disabled = false
+    }
+  }
+  void api<UpdateProgress>('/settings/update/progress', undefined, context.signal)
+    .then(watchUpdate, () => undefined)
   check.addEventListener('click', () => {
     void busy(check, checkState, '正在检查…', async () => {
       downloads.replaceChildren()
@@ -268,19 +316,15 @@ function appPage(context: PreferencesContext): HTMLElement {
       if (result.status === 'not_published') return '暂无发布版本'
       if (result.status === 'current') return '当前已是最新版本'
       if (!result.download) return '有新版本 ' + result.version + '，此系统的安装包尚未发布'
-      const download = button('下载安装包')
-      download.addEventListener('click', () => {
-        void busy(download, checkState, '正在下载安装包…', async () => {
-          const blob = await file('/settings/download', context.signal)
-          const url = URL.createObjectURL(blob)
-          const save = link(url, '')
-          save.download = 'Longa-' + result.version + (navigator.userAgent.includes('Windows') ? '-windows-x64-setup.exe' : '-mac-universal.dmg')
-          save.click()
-          window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
-          return '安装包已交给浏览器保存'
-        })
+      const install = button('更新并重启')
+      install.addEventListener('click', () => {
+        install.disabled = check.disabled = true
+        void api<UpdateProgress>('/settings/update', {}, context.signal).then(watchUpdate, error => {
+          check.disabled = false
+          if (!context.signal.aborted) updateFailed(errorText(error))
+        }).finally(() => { install.disabled = false })
       })
-      downloads.append(download)
+      downloads.append(install)
       return '有新版本 ' + result.version
     })
   })

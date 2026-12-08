@@ -153,6 +153,7 @@ export async function pair(): Promise<boolean> {
 
 async function request(
   path: string, data?: object, signal?: AbortSignal, cache: RequestCache = 'no-store',
+  priority?: RequestPriority,
 ): Promise<Response> {
   const headers = new Headers()
   if (token) headers.set('Authorization', 'Bearer ' + token)
@@ -163,6 +164,7 @@ async function request(
     headers,
     signal,
     cache,
+    priority,
     credentials: 'omit',
   })
   if (!response.ok) {
@@ -185,12 +187,8 @@ export async function api<T>(path: string, data?: object, signal?: AbortSignal):
   return (await request(path, data, signal)).json() as Promise<T>
 }
 
-export async function file(path: string, signal?: AbortSignal): Promise<Blob> {
-  return (await request(path, undefined, signal)).blob()
-}
-
-export async function artworkFile(id: string): Promise<Blob> {
-  return (await request('/artwork/' + encodeURIComponent(id), undefined, undefined, 'default')).blob()
+export async function artworkFile(id: string, priority?: RequestPriority): Promise<Blob> {
+  return (await request('/artwork/' + encodeURIComponent(id), undefined, undefined, 'default', priority)).blob()
 }
 
 export function moveToPort(port: number): boolean {

@@ -26,6 +26,7 @@ use crate::{
 mod autostart;
 pub mod browser;
 pub mod lyrics;
+pub mod update;
 
 #[derive(Clone)]
 pub struct Desktop {

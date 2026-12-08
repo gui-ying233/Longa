@@ -48,15 +48,27 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    if desktop::update::helper()? {
+        return Ok(());
+    }
+    let updated = desktop::update::restarted();
     let (storage, instance) = Storage::open()?;
     let Some(_instance) = instance else {
         return Ok(());
     };
     let preferences = storage.settings();
-    let listener = web::bind_local(preferences.port, None)?.context("无法打开本地端口")?;
+    let preferred_port = updated
+        .as_ref()
+        .map_or(preferences.port, |update| update.port);
+    let listener = web::bind_local(preferred_port, None)?.context("无法打开本地端口")?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, 4);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
         .enable_all()
         .build()?;
     let guard = runtime.enter();
@@ -77,6 +89,19 @@ fn run() -> Result<()> {
         library.clone(),
         storage.temporary_dir()?,
     );
+    if let Some(update) = &updated {
+        let resume = update.resume && player.snapshot().track.is_some();
+        let muted = update.muted;
+        let player = player.clone();
+        tokio::spawn(async move {
+            if muted {
+                let _ = player.command(playback::Action::ToggleMute).await;
+            }
+            if resume {
+                let _ = player.command(playback::Action::Toggle).await;
+            }
+        });
+    }
 
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -88,6 +113,7 @@ fn run() -> Result<()> {
         event_loop
     };
     let io = runtime.handle().clone();
+    let mut update_stage = updated.map(|update| update.stage);
     let desktop = Desktop::new(event_loop.create_proxy());
     let mut controller = Controller::new(
         desktop.clone(),
@@ -153,9 +179,21 @@ fn run() -> Result<()> {
                     Ok(icon) => tray = Some(icon),
                     Err(error) => eprintln!("Longa: 无法打开原生托盘：{error}"),
                 }
+                let just_updated = update_stage.is_some();
+                if let Some(stage) = update_stage.take() {
+                    io.spawn_blocking(move || desktop::update::cleanup(&stage));
+                }
                 if open_on_start || tray.is_none() {
                     let web = web.clone();
-                    io.spawn_blocking(move || open_web(&web));
+                    if just_updated {
+                        // Give the existing WebUI time to rejoin before opening a tab.
+                        io.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let _ = tokio::task::spawn_blocking(move || open_web(&web)).await;
+                        });
+                    } else {
+                        io.spawn_blocking(move || open_web(&web));
+                    }
                 }
             }
             Event::UserEvent(DesktopEvent::Open) => {

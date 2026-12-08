@@ -23,6 +23,7 @@ use self::netease::{Catalog, CatalogKind, Netease, SignInRequired};
 const FRESH: Duration = Duration::from_secs(75);
 const LYRIC_FRESH: Duration = Duration::from_secs(7 * 86_400);
 const BACKOFF: Duration = Duration::from_secs(15);
+const MAX_MEMORY_ENTRIES: usize = 64;
 
 #[derive(Clone)]
 pub struct Library {
@@ -66,6 +67,7 @@ pub struct LibraryView<T> {
 
 struct Entry {
     snapshot: Option<Snapshot>,
+    used: Instant,
     next_refresh: Instant,
     refreshing: bool,
     error: Option<String>,
@@ -214,7 +216,18 @@ impl Library {
     }
 
     fn entry<'a>(&self, entries: &'a mut HashMap<Key, Entry>, key: &Key) -> &'a mut Entry {
-        entries.entry(key.clone()).or_insert_with(|| Entry {
+        if !entries.contains_key(key) {
+            while entries.len() >= MAX_MEMORY_ENTRIES {
+                let oldest = entries
+                    .iter()
+                    .filter(|(_, entry)| !entry.refreshing && entry.changed.receiver_count() == 0)
+                    .min_by_key(|(_, entry)| entry.used)
+                    .map(|(key, _)| key.clone());
+                let Some(oldest) = oldest else { break };
+                entries.remove(&oldest);
+            }
+        }
+        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
             snapshot: self.storage.library_cache(&key.filename()).or_else(|| {
                 if key.1 != Content::Songs(Source::Likes) {
                     return None;
@@ -225,15 +238,18 @@ impl Library {
                     && queue.items.len() > 1)
                     .then(|| Snapshot {
                         revision: timestamp(),
-                        items: Items::Songs(Arc::new(queue.items)),
+                        items: Items::Songs(queue.items),
                     })
             }),
             next_refresh: Instant::now(),
+            used: Instant::now(),
             refreshing: false,
             error: None,
             attempt: 0,
             changed: watch::channel(()).0,
-        })
+        });
+        entry.used = Instant::now();
+        entry
     }
 
     async fn read(&self, key: Key, mut force: bool) -> Result<(Snapshot, bool, Option<String>)> {
