@@ -311,6 +311,7 @@ const views = [
   ['/likes', '我喜欢的音乐'],
   ['/daily', '每日推荐'],
   ['/fm', '私人漫游'],
+  ['/playlists', '我的歌单'],
   ['/podcasts', '我的播客'],
   ['/collection', '我的收藏'],
 ] as const
@@ -393,6 +394,7 @@ function navState(): void {
 
 function headerTitle(path: string): string | undefined {
   if (path.startsWith('/podcasts/')) return '我的播客'
+  if (path.startsWith('/playlists/')) return '我的歌单'
   if (path.startsWith('/collection/album/')) return '专辑'
   if (path.startsWith('/collection/playlist/')) return '歌单'
   if (path.startsWith('/artists/')) return '歌手'
@@ -549,6 +551,7 @@ function musicPage(path: string, signal: AbortSignal): HTMLElement {
   switch (path) {
     case '/likes': return songList('我喜欢的音乐', 'likes', undefined, signal)
     case '/daily': return songList('每日推荐', 'daily', undefined, signal)
+    case '/playlists': return catalog('我的歌单', 'created_playlists', signal)
     case '/podcasts': return catalog('我的播客', 'podcasts', signal)
     case '/collection':
     case '/collection/albums':
@@ -558,6 +561,9 @@ function musicPage(path: string, signal: AbortSignal): HTMLElement {
   if (id && /^[0-9]+$/.test(id)) {
     if (parts[0] === 'podcasts' && parts.length === 2) {
       return songList(detail || '播客节目', 'podcast', id, signal, { href: '/podcasts', text: '我的播客' })
+    }
+    if (parts[0] === 'playlists' && parts.length === 2) {
+      return songList(detail || '歌单', 'playlist', id, signal, { href: '/playlists', text: '我的歌单' })
     }
     if (parts[0] === 'collection' && parts.length === 3) {
       if (parts[1] === 'playlist') return songList(detail || '歌单', 'playlist', id, signal, back)
@@ -821,8 +827,16 @@ function collectionRow(item: Collection, prefix: string, showCover: typeof cover
   return row
 }
 
+const catalogViews = {
+  created_playlists: { prefix: '/playlists/', empty: '还没有创建歌单' },
+  playlists: { prefix: '/collection/playlist/', empty: '这里还没有收藏' },
+  albums: { prefix: '/collection/album/', empty: '这里还没有收藏' },
+  podcasts: { prefix: '/podcasts/', empty: '还没有订阅播客' },
+  artist_albums: { prefix: '/collection/album/', empty: '这里还没有专辑' },
+} as const
+
 function catalog(
-  title: string, type: 'playlists' | 'albums' | 'podcasts' | 'artist_albums', signal: AbortSignal,
+  title: string, type: keyof typeof catalogViews, signal: AbortSignal,
   id?: string, back?: { href: string; text: string },
 ): HTMLElement {
   const pane = page(title, back)
@@ -838,8 +852,7 @@ function catalog(
   const list = el('ul', 'list')
   const showCover = listCovers(main, signal)
   pane.append(list)
-  const prefix = type === 'podcasts' ? '/podcasts/' : type === 'playlists' ? '/collection/playlist/' : '/collection/album/'
-  const empty = type === 'podcasts' ? '还没有订阅播客' : type === 'artist_albums' ? '这里还没有专辑' : '这里还没有收藏'
+  const { prefix, empty } = catalogViews[type]
   paged(pane, list, type, id, signal, (item: Collection) => collectionRow(item, prefix, showCover), empty)
   return pane
 }

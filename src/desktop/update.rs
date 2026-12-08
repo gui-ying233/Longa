@@ -70,6 +70,7 @@ pub fn installed_executable() -> Result<PathBuf> {
 pub fn launch(
     executable: PathBuf,
     package: &Path,
+    checksum: &str,
     report: PathBuf,
     version: String,
     port: u16,
@@ -96,6 +97,7 @@ pub fn launch(
     let child = command
         .arg(HELPER)
         .arg(stage.path())
+        .arg(checksum)
         .spawn()
         .context("无法启动更新程序")?;
     Ok(Launch {
@@ -110,13 +112,17 @@ pub fn helper() -> Result<bool> {
         return Ok(false);
     }
     let stage = PathBuf::from(args.next().context("缺少更新目录")?);
+    let checksum = args
+        .next()
+        .and_then(|word| word.into_string().ok())
+        .context("缺少更新校验值")?;
     let plan = plan(&stage)?;
     platform::verify_installation(&plan.executable)?;
     if let Err(error) = platform::wait_for_parent(plan.parent) {
         save_report(&plan, Some(&error));
         return Err(error);
     }
-    let applied = platform::apply(&stage, &plan);
+    let applied = platform::apply(&stage, &plan, &checksum);
     save_report(&plan, applied.as_ref().err());
     if let Err(error) = platform::restart(&stage, &plan) {
         if applied.is_ok() {
@@ -351,7 +357,7 @@ mod platform {
         }
     }
 
-    pub fn apply(stage: &Path, plan: &Plan) -> Result<()> {
+    pub fn apply(stage: &Path, plan: &Plan, _checksum: &str) -> Result<()> {
         swap(stage, plan)
     }
 
@@ -391,13 +397,34 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{ffi::OsString, os::windows::process::CommandExt};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::{
-            CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    use sha2::{Digest, Sha256};
+    use std::{
+        ffi::{OsStr, OsString},
+        io::Read,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+            process::CommandExt,
         },
     };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        Storage::FileSystem::FILE_SHARE_READ,
+        System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+        },
+        System::Threading::{
+            CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+        UI::{
+            Shell::{
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+            },
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    use windows_sys::w;
 
     const INSTALLER: &str = "Longa-update-installer.exe";
 
@@ -449,24 +476,123 @@ mod platform {
         Ok(())
     }
 
-    pub fn apply(stage: &Path, plan: &Plan) -> Result<()> {
+    pub fn apply(stage: &Path, plan: &Plan, checksum: &str) -> Result<()> {
+        let installer = stage.join(INSTALLER);
+        let _verified = verify_installer(&installer, checksum)?;
+        let target = install_directory(&plan.executable)?;
+        let machine = machine_installation(target);
         let mut directory = OsString::from("/D=");
-        directory.push(install_directory(&plan.executable)?);
+        directory.push(target);
         // NSIS expects /D= to be unquoted and at the very end of the command line.
-        let result = Command::new(stage.join(INSTALLER))
-            .args(["/S", "/NS"])
-            .raw_arg(directory)
-            .status()
-            .context("无法启动 Windows 安装程序")
-            .and_then(|status| {
-                ensure!(status.success(), "Windows 安装失败（{status}）");
-                ensure!(plan.executable.is_file(), "安装程序未生成 Longa");
-                Ok(())
-            });
-        if result.is_err() {
+        let result = (if machine {
+            run_machine_installer(&installer, &directory)
+        } else {
+            Command::new(&installer)
+                .args(["/S", "/NS"])
+                .raw_arg(directory)
+                .status()
+                .context("无法启动 Windows 安装程序")
+                .and_then(|status| {
+                    ensure!(status.success(), "Windows 安装失败（{status}）");
+                    Ok(())
+                })
+        })
+        .and_then(|()| {
+            ensure!(plan.executable.is_file(), "安装程序未生成 Longa");
+            Ok(())
+        });
+        if result.is_err() && !machine {
             rollback(stage, plan)?;
         }
         result
+    }
+
+    fn machine_installation(target: &Path) -> bool {
+        let mut buffer = [0u16; 32768];
+        let mut bytes = std::mem::size_of_val(&buffer) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Longa"),
+                w!("InstallLocation"),
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        let length = buffer
+            .iter()
+            .position(|&word| word == 0)
+            .unwrap_or(buffer.len());
+        let registered = PathBuf::from(OsString::from_wide(&buffer[..length]));
+        matches!((registered.canonicalize(), target.canonicalize()), (Ok(left), Ok(right))
+            if left.as_os_str().eq_ignore_ascii_case(right.as_os_str()))
+    }
+
+    fn verify_installer(installer: &Path, checksum: &str) -> Result<fs::File> {
+        // Keep a read-only sharing handle open until the installer exits.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(installer)
+            .context("无法锁定 Windows 安装程序")?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 32 * 1024];
+        loop {
+            let bytes = file.read(&mut buffer)?;
+            if bytes == 0 {
+                break;
+            }
+            digest.update(&buffer[..bytes]);
+        }
+        ensure!(
+            hex::encode(digest.finalize()).eq_ignore_ascii_case(checksum),
+            "更新文件校验失败"
+        );
+        Ok(file)
+    }
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn run_machine_installer(installer: &Path, directory: &OsStr) -> Result<()> {
+        let file = wide(installer.as_os_str());
+        let mut arguments = OsString::from("/S /NS /AllUsers ");
+        arguments.push(directory);
+        let arguments = wide(&arguments);
+        let mut request = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpFile: file.as_ptr(),
+            lpParameters: arguments.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut request) } == 0 {
+            let error = std::io::Error::last_os_error();
+            anyhow::ensure!(
+                error.raw_os_error() != Some(ERROR_CANCELLED as i32),
+                "已取消 Windows 管理员授权"
+            );
+            return Err(error).context("无法启动系统级安装");
+        }
+        ensure!(!request.hProcess.is_null(), "无法等待系统级安装完成");
+        let mut code = 0;
+        let waited = unsafe { WaitForSingleObject(request.hProcess, INFINITE) };
+        let received = unsafe { GetExitCodeProcess(request.hProcess, &mut code) };
+        unsafe { CloseHandle(request.hProcess) };
+        ensure!(
+            waited == WAIT_OBJECT_0 && received != 0,
+            "无法读取系统级安装结果"
+        );
+        ensure!(code == 0, "Windows 安装失败（退出码 {code}）");
+        Ok(())
     }
 
     pub fn rollback(stage: &Path, plan: &Plan) -> Result<()> {

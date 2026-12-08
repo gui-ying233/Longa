@@ -73,7 +73,7 @@ function prepareWindows() {
     timestampUrl: 'http://timestamp.digicert.com',
   } : undefined
   config.nsis = {
-    installMode: 'currentUser',
+    template: resolve('.github/installer.nsi'),
     installerIcon: join(assets, 'Longa.ico'),
     languages: ['SimpChinese', 'English'],
   }

@@ -99,6 +99,7 @@ pub struct Catalog<T = Collection> {
 pub enum CatalogKind {
     Podcasts,
     Playlists,
+    CreatedPlaylists,
     Albums,
     ArtistAlbums(u64),
 }
@@ -398,8 +399,7 @@ impl Netease {
             .flatten()
             .find(|item| {
                 number(&item["specialType"]) == Some(5)
-                    && number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
-                        == Some(user.profile.id)
+                    && playlist_owner(item) == Some(user.profile.id)
             })
             .and_then(|item| number(&item["id"]))
             .context("找不到你的喜欢歌单")
@@ -677,7 +677,7 @@ impl Netease {
                 .await?,
                 "data",
             ),
-            CatalogKind::Playlists => (
+            CatalogKind::Playlists | CatalogKind::CreatedPlaylists => (
                 self.user_playlists(user.as_ref().ok_or(SignInRequired)?, offset)
                     .await?,
                 "playlist",
@@ -693,13 +693,17 @@ impl Netease {
                 "hotAlbums",
             ),
         };
+        let account = user.as_ref().map(|user| user.profile.id);
         let items = rows(&body[field])
             .iter()
-            .filter(|item| {
-                !matches!(kind, CatalogKind::Playlists)
-                    || item["subscribed"].as_bool().unwrap_or(false)
-                    || number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
-                        != user.as_ref().map(|user| user.profile.id)
+            .filter(|item| match kind {
+                CatalogKind::CreatedPlaylists => {
+                    playlist_owner(item) == account && number(&item["specialType"]) != Some(5)
+                }
+                CatalogKind::Playlists => {
+                    item["subscribed"].as_bool().unwrap_or(false) || playlist_owner(item) != account
+                }
+                _ => true,
             })
             .filter_map(|value| {
                 let credit = text(&value["creator"]["nickname"])
@@ -1011,6 +1015,10 @@ fn qr_image(text: &str) -> Result<Vec<u8>> {
 
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn playlist_owner(item: &Value) -> Option<u64> {
+    number(&item["userId"]).or_else(|| number(&item["creator"]["userId"]))
 }
 
 fn number(value: &Value) -> Option<u64> {

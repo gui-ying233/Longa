@@ -97,7 +97,7 @@ fn select_tab(windows: &[HWND], firefox: bool) -> Option<HWND> {
             let Ok(title) = (unsafe { tab.CurrentName() }) else {
                 continue;
             };
-            let title = title.to_string();
+            let title = String::from_utf16_lossy(&title);
             if (title == "Longa" || title.ends_with(" · Longa"))
                 && let Ok(select) = unsafe {
                     tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(

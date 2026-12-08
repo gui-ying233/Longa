@@ -182,6 +182,19 @@ impl Web {
         listener.tabs.open(&web_origin(listener.port))
     }
 
+    pub(crate) async fn request_quit(&self) -> Result<(), WebError> {
+        if self.update_progress.lock().unwrap().running() {
+            return Err(WebError(StatusCode::CONFLICT, "正在更新 Longa".into()));
+        }
+        self.player.command(Action::Quit).await?;
+        let quit = self.quit.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            quit();
+        });
+        Ok(())
+    }
+
     pub fn serve(&self, listener: tokio::net::TcpListener) {
         let router = self.router();
         let stop = self.listener.stop.clone();
@@ -323,7 +336,13 @@ fn artist_credit(artist: &Artist) -> Value {
     json!({"name": artist.name, "id": artist.id.map(|id| id.to_string())})
 }
 
-struct WebError(StatusCode, String);
+pub(crate) struct WebError(StatusCode, String);
+
+impl std::fmt::Display for WebError {
+    fn fmt(&self, formatted: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatted.write_str(&self.1)
+    }
+}
 
 impl From<anyhow::Error> for WebError {
     fn from(error: anyhow::Error) -> Self {
@@ -877,6 +896,7 @@ async fn library(
     let catalog = match kind.as_str() {
         "podcasts" => Some((CatalogKind::Podcasts, 30)),
         "playlists" => Some((CatalogKind::Playlists, 50)),
+        "created_playlists" => Some((CatalogKind::CreatedPlaylists, 50)),
         "albums" => Some((CatalogKind::Albums, 30)),
         "artist_albums" => Some((CatalogKind::ArtistAlbums(parse_id(page.id.as_deref())?), 30)),
         _ => None,
@@ -1260,15 +1280,7 @@ async fn restart(State(web): State<Web>) -> WebResult<Json<Value>> {
 }
 
 async fn quit(State(web): State<Web>) -> WebResult<Json<Value>> {
-    if web.update_progress.lock().unwrap().running() {
-        return Err(WebError(StatusCode::CONFLICT, "正在更新 Longa".into()));
-    }
-    web.player.command(Action::Quit).await?;
-    let quit = web.quit.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        quit();
-    });
+    web.request_quit().await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1407,6 +1419,7 @@ async fn apply_update(web: &Web, asset: UpdateAsset) -> WebResult<()> {
         }
     }
     let package = verified_update(web, &asset).await?;
+    let checksum = asset.digest.context("发布缺少更新校验值")?;
     *web.update_progress.lock().unwrap() = UpdateProgress::Preparing;
     let player = web.player.clone();
     let port = web.active.lock().unwrap().port;
@@ -1414,6 +1427,7 @@ async fn apply_update(web: &Web, asset: UpdateAsset) -> WebResult<()> {
         desktop::update::launch(
             executable,
             package.path(),
+            &checksum,
             report,
             asset.version,
             port,

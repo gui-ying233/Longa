@@ -8,14 +8,17 @@ mod playback;
 mod storage;
 mod web;
 
-use std::{io::Cursor, time::Duration};
+use std::{io::Cursor, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use tao::{
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
 };
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
+};
 
 use crate::{
     desktop::{Controller, Desktop},
@@ -28,6 +31,7 @@ use crate::{
 
 enum DesktopEvent {
     Open,
+    RequestExit,
     Exit,
     Configure(
         desktop::Request,
@@ -39,6 +43,8 @@ enum DesktopEvent {
     #[cfg(target_os = "macos")]
     LyricsReady,
 }
+
+const TRAY_QUIT: &str = "quit-longa";
 
 fn main() {
     if let Err(error) = run() {
@@ -145,6 +151,12 @@ fn run() -> Result<()> {
     web.serve(listener);
     drop(guard);
     let open = event_loop.create_proxy();
+    let quit = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        if event.id.0 == TRAY_QUIT {
+            let _ = quit.send_event(DesktopEvent::RequestExit);
+        }
+    })));
     #[cfg(target_os = "macos")]
     let reopen = open.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
@@ -170,7 +182,16 @@ fn run() -> Result<()> {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 controller.initialize(target);
-                let builder = TrayIconBuilder::new().with_tooltip("Longa");
+                let quit = MenuItem::with_id(TRAY_QUIT, "退出 Longa", true, None);
+                let mut builder = TrayIconBuilder::new().with_tooltip("Longa");
+                match Menu::with_items(&[&quit]) {
+                    Ok(menu) => {
+                        builder = builder
+                            .with_menu(Box::new(menu))
+                            .with_menu_on_left_click(false);
+                    }
+                    Err(error) => eprintln!("Longa: 无法创建托盘菜单：{error}"),
+                }
                 #[cfg(target_os = "macos")]
                 let builder = builder.with_icon_templated(icon.clone());
                 #[cfg(windows)]
@@ -209,6 +230,14 @@ fn run() -> Result<()> {
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } => {
                 let _ = reopen.send_event(DesktopEvent::Open);
+            }
+            Event::UserEvent(DesktopEvent::RequestExit) => {
+                let web = web.clone();
+                io.spawn(async move {
+                    if let Err(error) = web.request_quit().await {
+                        eprintln!("Longa: {error}");
+                    }
+                });
             }
             Event::UserEvent(DesktopEvent::Exit) => {
                 drop(tray.take());
