@@ -8,8 +8,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::body::Bytes;
 use reqwest::{
     Client, Method, Response, StatusCode,
-    header::{HeaderMap, LOCATION},
+    header::{HeaderMap, HeaderValue, LOCATION},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -90,6 +91,30 @@ impl Resource {
 #[derive(Clone)]
 pub struct Transport {
     inner: Arc<Mutex<Arc<Generation>>>,
+    traffic: Arc<Traffic>,
+    priority: Priority,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Priority {
+    Playback,
+    Interactive,
+    Upcoming,
+    Prefetch,
+}
+
+struct Traffic {
+    startup: watch::Sender<usize>,
+    artwork: Arc<Semaphore>,
+    pages: Arc<Semaphore>,
+}
+
+pub struct MediaDemand(watch::Sender<usize>);
+
+impl Drop for MediaDemand {
+    fn drop(&mut self) {
+        self.0.send_modify(|active| *active -= 1);
+    }
 }
 
 struct Generation {
@@ -135,6 +160,43 @@ impl Transport {
         let route = Route::from_settings(settings, password).unwrap_or(Route::Unavailable);
         Self {
             inner: Arc::new(Mutex::new(Arc::new(Generation::new(route)))),
+            traffic: Arc::new(Traffic {
+                startup: watch::channel(0).0,
+                artwork: Arc::new(Semaphore::new(2)),
+                pages: Arc::new(Semaphore::new(1)),
+            }),
+            priority: Priority::Interactive,
+        }
+    }
+
+    pub fn prioritized(&self, priority: Priority) -> Self {
+        Self {
+            priority,
+            ..self.clone()
+        }
+    }
+
+    pub fn is_prefetch(&self) -> bool {
+        self.priority == Priority::Prefetch
+    }
+
+    pub fn media_starting(&self) -> MediaDemand {
+        self.traffic.startup.send_modify(|active| *active += 1);
+        MediaDemand(self.traffic.startup.clone())
+    }
+
+    pub async fn prefetch(&self, resource: Resource) -> Result<OwnedSemaphorePermit> {
+        let pool = match resource {
+            Resource::Artwork => &self.traffic.artwork,
+            _ => &self.traffic.pages,
+        };
+        let mut startup = self.traffic.startup.subscribe();
+        loop {
+            startup.wait_for(|&active| active == 0).await?;
+            let permit = pool.clone().acquire_owned().await?;
+            if *startup.borrow() == 0 {
+                return Ok(permit);
+            }
         }
     }
 
@@ -170,10 +232,19 @@ impl Transport {
         resource: Resource,
         mut url: Url,
         method: Method,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         form: Option<Vec<(&str, String)>>,
     ) -> Result<Reply> {
         let generation = self.inner.lock().unwrap().clone();
+        if !matches!(resource, Resource::Release) {
+            let urgency = match self.priority {
+                Priority::Playback => "u=0",
+                Priority::Interactive => "u=2",
+                Priority::Upcoming => "u=3",
+                Priority::Prefetch => "u=6, i",
+            };
+            headers.insert("priority", HeaderValue::from_static(urgency));
+        }
         let send = async {
             for _ in 0..=5 {
                 ensure!(resource.allows(&url), "服务返回了无法使用的地址");

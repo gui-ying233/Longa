@@ -179,17 +179,43 @@ impl Library {
     }
 
     pub async fn prefetch_details(&self, track: &Media) {
+        use crate::network::Resource;
+        let background = self.prefetched();
         let artwork = async {
             if let Some(id) = self.artwork.identify(track.cover.as_deref()) {
-                let _ = self.artwork.get(&id, &self.netease.transport).await;
+                let _ = self.artwork.get(&id, &background.netease.transport).await;
             }
         };
         let lyrics = async {
-            if track.kind == MediaKind::Song {
-                let _ = self.lyrics(track.id).await;
+            if track.kind == MediaKind::Song
+                && let Ok(_permit) = background.netease.transport.prefetch(Resource::Api).await
+            {
+                let _ = background.lyrics(track.id).await;
             }
         };
         tokio::join!(artwork, lyrics);
+    }
+
+    pub fn prefetched(&self) -> Self {
+        let mut library = self.clone();
+        library.netease.transport = library
+            .netease
+            .transport
+            .prioritized(crate::network::Priority::Prefetch);
+        library
+    }
+
+    pub async fn artwork_bytes(&self, id: &str) -> Option<axum::body::Bytes> {
+        let transport = self
+            .netease
+            .transport
+            .prioritized(crate::network::Priority::Prefetch);
+        self.artwork
+            .get(id, &transport)
+            .await
+            .ok()
+            .flatten()
+            .map(|image| image.bytes)
     }
 
     fn lyric_key(&self, id: u64) -> Key {

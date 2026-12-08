@@ -89,6 +89,7 @@ interface ArtworkEntry {
   size: number
   loading: number
   cached: boolean
+  background?: AbortController
 }
 
 const artwork = new Map<string, ArtworkEntry>()
@@ -96,21 +97,28 @@ const maxArtworkBytes = 32 * 1024 * 1024
 const maxArtworkEntries = 96
 const attached = new WeakMap<HTMLElement, string | null>()
 
-function loadArtwork(id: string, priority?: RequestPriority): ArtworkEntry {
+function loadArtwork(id: string, priority: RequestPriority): ArtworkEntry {
   const cached = artwork.get(id)
   if (cached) {
     artwork.delete(id)
-    artwork.set(id, cached)
-    return cached
+    if (priority === 'low' || !cached.background || cached.url) {
+      artwork.set(id, cached)
+      return cached
+    }
+    cached.cached = false
+    cached.background.abort()
   }
+  const background = priority === 'low' ? new AbortController() : undefined
   const entry: ArtworkEntry = {
-    pending: artworkFile(id, priority).then(blob => ({ url: URL.createObjectURL(blob), size: blob.size })),
-    size: 0, loading: 0, cached: true,
+    pending: artworkFile(id, priority, background?.signal).then(blob => ({ url: URL.createObjectURL(blob), size: blob.size })),
+    size: 0, loading: 0, cached: true, background,
   }
   artwork.set(id, entry)
   void entry.pending.then(value => {
     entry.url = value.url
     entry.size = value.size
+    entry.background = undefined
+    releaseArtwork(entry)
     let bytes = 0
     for (const image of artwork.values()) bytes += image.size
     for (const [key, image] of artwork) {
@@ -121,19 +129,23 @@ function loadArtwork(id: string, priority?: RequestPriority): ArtworkEntry {
       releaseArtwork(image)
       bytes -= image.size
     }
-  }, () => artwork.delete(id))
+  }, () => { if (artwork.get(id) === entry) artwork.delete(id) })
   return entry
 }
 
-export function prefetchArtwork(items: { artwork: string | null }[], current: () => boolean): void {
+export function prefetchArtwork(items: { artwork: string | null }[], signal: AbortSignal): void {
   const ids = [...new Set(items.flatMap(item => item.artwork ? [item.artwork] : []))]
   let index = 0
   const next = async () => {
-    while (current() && index < ids.length) {
-      await loadArtwork(ids[index++]!, 'low').pending.catch(() => undefined)
+    while (!signal.aborted && index < ids.length) {
+      const entry = loadArtwork(ids[index++]!, 'low')
+      const abort = () => entry.background?.abort()
+      signal.addEventListener('abort', abort, { once: true })
+      await entry.pending.catch(() => undefined)
+      signal.removeEventListener('abort', abort)
     }
   }
-  for (let worker = 0; worker < 3 && worker < ids.length; worker++) void next()
+  for (let worker = 0; worker < 2 && worker < ids.length; worker++) void next()
 }
 
 function releaseArtwork(entry: ArtworkEntry): void {
@@ -143,12 +155,12 @@ function releaseArtwork(entry: ArtworkEntry): void {
   }
 }
 
-export function cover(frame: HTMLElement, id: string | null): void {
+export function cover(frame: HTMLElement, id: string | null, priority: RequestPriority = 'high'): void {
   if (attached.has(frame) && attached.get(frame) === id) return
   attached.set(frame, id)
   frame.replaceChildren()
   if (!id) return
-  const entry = loadArtwork(id)
+  const entry = loadArtwork(id, priority)
   entry.loading++
   const release = () => {
     entry.loading--
@@ -173,7 +185,7 @@ export function cover(frame: HTMLElement, id: string | null): void {
 }
 
 export function listCovers(root: HTMLElement, signal: AbortSignal): typeof cover {
-  if (!('IntersectionObserver' in window)) return cover
+  if (!('IntersectionObserver' in window)) return (frame, id) => cover(frame, id, 'auto')
   const waiting = new Map<HTMLElement, string>()
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
@@ -182,7 +194,7 @@ export function listCovers(root: HTMLElement, signal: AbortSignal): typeof cover
       const id = waiting.get(frame)
       observer.unobserve(frame)
       waiting.delete(frame)
-      if (id && frame.isConnected) cover(frame, id)
+      if (id && frame.isConnected) cover(frame, id, 'auto')
     }
   }, { root, rootMargin: '120px 0px' })
   signal.addEventListener('abort', () => { observer.disconnect(); waiting.clear() }, { once: true })

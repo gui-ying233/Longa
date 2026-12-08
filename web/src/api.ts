@@ -158,6 +158,7 @@ async function request(
   const headers = new Headers()
   if (token) headers.set('Authorization', 'Bearer ' + token)
   if (data) headers.set('Content-Type', 'application/json')
+  if (priority === 'low') headers.set('X-Longa-Prefetch', '1')
   const response = await fetch('/api' + path, {
     method: data ? 'POST' : 'GET',
     body: data ? JSON.stringify(data) : undefined,
@@ -183,12 +184,12 @@ async function request(
   return response
 }
 
-export async function api<T>(path: string, data?: object, signal?: AbortSignal): Promise<T> {
-  return (await request(path, data, signal)).json() as Promise<T>
+export async function api<T>(path: string, data?: object, signal?: AbortSignal, priority?: RequestPriority): Promise<T> {
+  return (await request(path, data, signal, 'no-store', priority)).json() as Promise<T>
 }
 
-export async function artworkFile(id: string, priority?: RequestPriority): Promise<Blob> {
-  return (await request('/artwork/' + encodeURIComponent(id), undefined, undefined, 'default', priority)).blob()
+export async function artworkFile(id: string, priority: RequestPriority, signal?: AbortSignal): Promise<Blob> {
+  return (await request('/artwork/' + encodeURIComponent(id), undefined, signal, 'default', priority)).blob()
 }
 
 export function moveToPort(port: number): boolean {

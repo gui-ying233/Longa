@@ -40,6 +40,7 @@ enum DesktopEvent {
     HotKey(u32),
     LyricsAction(desktop::lyrics::WindowAction),
     LyricsFrame(desktop::lyrics::Frame),
+    Media(desktop::media::Update),
     #[cfg(target_os = "macos")]
     LyricsReady,
 }
@@ -200,6 +201,11 @@ fn run() -> Result<()> {
                     Ok(icon) => tray = Some(icon),
                     Err(error) => eprintln!("Longa: 无法打开原生托盘：{error}"),
                 }
+                #[cfg(windows)]
+                let media_window = tray.as_ref().map(|icon| icon.window_handle());
+                #[cfg(target_os = "macos")]
+                let media_window = None;
+                controller.initialize_media(media_window);
                 let just_updated = update_stage.is_some();
                 if let Some(stage) = update_stage.take() {
                     io.spawn_blocking(move || desktop::update::cleanup(&stage));
@@ -240,6 +246,7 @@ fn run() -> Result<()> {
                 });
             }
             Event::UserEvent(DesktopEvent::Exit) => {
+                controller.close_media();
                 drop(tray.take());
                 *control = ControlFlow::Exit;
             }
@@ -251,6 +258,7 @@ fn run() -> Result<()> {
                 controller.lyrics_action(action, target)
             }
             Event::UserEvent(DesktopEvent::LyricsFrame(frame)) => controller.frame(frame),
+            Event::UserEvent(DesktopEvent::Media(update)) => controller.media(update),
             #[cfg(target_os = "macos")]
             Event::UserEvent(DesktopEvent::LyricsReady) => controller.redraw(),
             Event::WindowEvent {

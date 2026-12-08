@@ -22,7 +22,7 @@ pub(super) struct StereoResampler {
 
 impl StereoResampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Result<Self> {
-        let parameters = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2)
+        let parameters = SincInterpolationParameters::new(192, WindowFunction::BlackmanHarris2)
             .oversampling_factor(64);
         let filter = Async::new_sinc(
             f64::from(output_rate) / f64::from(input_rate),

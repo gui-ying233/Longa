@@ -2,20 +2,14 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
     pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
     task::{Context as TaskContext, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
-use cpal::{
-    FromSample, SampleFormat, SizedSample,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
+use cpal::traits::{DeviceTrait, HostTrait};
 use futures_util::{Stream, stream};
 use reqwest::{
     StatusCode,
@@ -23,10 +17,7 @@ use reqwest::{
         ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, RANGE, REFERER,
     },
 };
-use ringbuf::{
-    HeapProd, HeapRb,
-    traits::{Consumer, Observer, Producer, Split},
-};
+use ringbuf::{HeapProd, traits::Producer};
 use stream_download::{
     Settings, StreamDownload,
     source::{ContentLength, DecodeError, SourceStream, StreamOutcome},
@@ -40,22 +31,25 @@ use symphonia::core::{
     units::Time,
 };
 use tokio::sync::mpsc;
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
     library::netease::Netease,
     model::{OutputDevice, Preview, Quality},
-    network::{Interrupted, Resource, Transport, retryable_status},
+    network::{Interrupted, MediaDemand, Priority, Resource, Transport, retryable_status},
 };
 
 use super::cache::{AudioCache, AudioSource};
+use super::output::{Output, OutputControl, Segment, prefill_frames};
 use super::resample::{Frame, StereoResampler};
 
 const MAX_MEDIA_BYTES: u64 = 768 * 1024 * 1024;
 
 pub enum Event {
-    Finished(u64, Result<()>),
+    TrackDrained(u64),
+    SourceReady(u64),
+    OutputFailed(u64, anyhow::Error),
 }
 
 #[derive(Debug)]
@@ -70,16 +64,27 @@ impl std::fmt::Display for RestartOutput {
 impl std::error::Error for RestartOutput {}
 
 pub struct Active {
-    signal: Arc<Signal>,
+    id: u64,
+    control: Arc<OutputControl>,
+    segment: Arc<Segment>,
+    queue: mpsc::Sender<DecodeJob>,
 }
 
-pub struct Prefetched {
-    pub song: u64,
-    pub buffer: AbortOnDropHandle<Result<Prepared>>,
-    pub details: AbortOnDropHandle<()>,
+struct DecodeJob {
+    segment: Arc<Segment>,
+    request: PlaybackRequest,
+    demand: Option<MediaDemand>,
 }
 
-pub struct Prepared {
+#[derive(Clone)]
+struct AudioSourceContext {
+    client: Netease,
+    directory: PathBuf,
+    cache: AudioCache,
+    events: mpsc::Sender<Event>,
+}
+
+struct Prepared {
     input: Box<dyn MediaSource>,
     stop_download: Option<CancellationToken>,
     extension: Option<String>,
@@ -93,24 +98,16 @@ pub struct Position {
     pub preview: Option<Preview>,
 }
 
-struct Signal {
-    cancel: CancellationToken,
-    paused: AtomicBool,
-    buffering: AtomicBool,
-    volume: AtomicU32,
-    frames: AtomicU64,
-    sample_rate: AtomicU32,
-    start: OnceLock<(u64, Option<Preview>)>,
-    downloaded: OnceLock<Arc<OnceLock<bool>>>,
-}
-
 pub struct PlaybackRequest {
-    pub epoch: u64,
     pub song: u64,
     pub start_ms: u64,
-    pub volume: f32,
     pub quality: Quality,
-    pub output_device: Option<String>,
+}
+
+pub(super) struct OutputRequest {
+    pub id: u64,
+    pub volume: f32,
+    pub device: Option<String>,
 }
 
 pub fn output_devices() -> Result<Vec<OutputDevice>> {
@@ -152,45 +149,75 @@ fn choose_output(selected: Option<&str>) -> Result<cpal::Device> {
 
 impl Active {
     pub(super) fn start(
+        output: OutputRequest,
         request: PlaybackRequest,
         client: Netease,
         directory: PathBuf,
         cache: AudioCache,
         events: mpsc::Sender<Event>,
-        prefetched: Option<Prefetched>,
     ) -> Self {
-        let signal = Arc::new(Signal {
-            cancel: CancellationToken::new(),
-            paused: AtomicBool::new(false),
-            buffering: AtomicBool::new(true),
-            volume: AtomicU32::new(request.volume.to_bits()),
-            frames: AtomicU64::new(0),
-            sample_rate: AtomicU32::new(0),
-            start: OnceLock::new(),
-            downloaded: OnceLock::new(),
-        });
-        let worker = signal.clone();
-        tokio::spawn(async move {
-            let result = play(
-                &request,
-                client,
-                directory,
-                cache,
-                worker.clone(),
-                prefetched,
-            )
-            .await;
-            if !worker.cancel.is_cancelled() {
-                let _ = events.send(Event::Finished(request.epoch, result)).await;
-            }
-        });
-        Self { signal }
+        let control = Arc::new(OutputControl::new(output.volume));
+        let segment = Arc::new(Segment::new(control.cancel.child_token()));
+        let (queue, jobs) = mpsc::channel(4);
+        let first = DecodeJob {
+            segment: segment.clone(),
+            request,
+            demand: Some(client.transport.media_starting()),
+        };
+        segment.activate();
+        let context = AudioSourceContext {
+            client,
+            directory,
+            cache,
+            events,
+        };
+        let id = output.id;
+        tokio::spawn(run_output(
+            id,
+            control.clone(),
+            output.device,
+            first,
+            jobs,
+            context,
+        ));
+        Self {
+            id,
+            control,
+            segment,
+            queue,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn stage(&self, request: PlaybackRequest) -> Option<Arc<Segment>> {
+        let segment = Arc::new(Segment::new(self.control.cancel.child_token()));
+        self.queue
+            .try_send(DecodeJob {
+                segment: segment.clone(),
+                request,
+                demand: None,
+            })
+            .ok()?;
+        Some(segment)
+    }
+
+    pub(super) fn adopt(&mut self, segment: Arc<Segment>) {
+        self.segment.stop();
+        segment.activate();
+        self.segment = segment;
+    }
+
+    pub fn result(&self) -> Option<Result<()>> {
+        self.segment.take_result()
     }
 
     pub fn position(&self) -> Option<Position> {
-        let &(start_ms, preview) = self.signal.start.get()?;
-        let frames = self.signal.frames.load(Relaxed);
-        let rate = u64::from(self.signal.sample_rate.load(Relaxed)).max(1);
+        let &(start_ms, preview) = self.segment.start.get()?;
+        let frames = self.segment.frames.load(Relaxed);
+        let rate = u64::from(self.segment.rate.load(Relaxed)).max(1);
         let elapsed_ms = frames.saturating_mul(1_000) / rate;
         Some(Position {
             position_ms: start_ms.saturating_add(elapsed_ms),
@@ -200,34 +227,35 @@ impl Active {
     }
 
     pub fn buffering(&self) -> bool {
-        self.signal.buffering.load(Relaxed)
+        self.segment.buffering.load(Relaxed)
     }
 
     pub fn downloaded(&self) -> bool {
-        self.signal.downloaded.get().and_then(|value| value.get()) == Some(&true)
+        self.segment.downloaded.get().and_then(|value| value.get()) == Some(&true)
     }
 
     pub fn pause(&self, paused: bool) {
-        self.signal.paused.store(paused, Relaxed);
+        self.control.paused.store(paused, Relaxed);
     }
 
-    pub fn volume(&self, value: f32) {
-        self.signal.volume.store(value.to_bits(), Relaxed);
+    pub fn volume(&self, value: f32, immediate: bool) {
+        self.control.volume(value, immediate);
     }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.signal.cancel.cancel();
+        self.control.stop();
     }
 }
 
-pub(super) async fn prepare(
+async fn prepare(
     client: &Netease,
     directory: PathBuf,
     cache: &AudioCache,
     song: u64,
     quality: Quality,
+    segment: Arc<Segment>,
 ) -> Result<Prepared> {
     let key = format!("{song}-{}", quality.level());
     let generation = cache.generation();
@@ -259,6 +287,7 @@ pub(super) async fn prepare(
         cache: cache.clone(),
         key,
         source: metadata.clone(),
+        segment,
     })
     .await
     .map_err(|error| error.0)?;
@@ -294,46 +323,139 @@ fn cached_audio(file: std::fs::File, source: AudioSource) -> Prepared {
     }
 }
 
-async fn play(
-    request: &PlaybackRequest,
-    client: Netease,
-    directory: PathBuf,
-    cache: AudioCache,
-    signal: Arc<Signal>,
-    prefetched: Option<Prefetched>,
+async fn run_output(
+    id: u64,
+    control: Arc<OutputControl>,
+    device: Option<String>,
+    first: DecodeJob,
+    mut jobs: mpsc::Receiver<DecodeJob>,
+    source: AudioSourceContext,
+) {
+    let open = tokio::task::spawn_blocking({
+        let control = control.clone();
+        move || Output::open(&choose_output(device.as_deref())?, control)
+    });
+    let result = match open.await {
+        Ok(Ok(mut output)) => {
+            let result = run_jobs(id, &control, &mut output, first, &mut jobs, &source).await;
+            tokio::task::spawn_blocking(move || drop(output)).await.ok();
+            result
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(RestartOutput("音频线程已停止").into()),
+    };
+    if let Err(error) = result
+        && !control.cancel.is_cancelled()
+    {
+        let _ = source.events.send(Event::OutputFailed(id, error)).await;
+    }
+}
+
+async fn run_jobs(
+    id: u64,
+    control: &OutputControl,
+    output: &mut Output,
+    first: DecodeJob,
+    jobs: &mut mpsc::Receiver<DecodeJob>,
+    source: &AudioSourceContext,
 ) -> Result<()> {
-    let (buffer, _details) = match prefetched {
-        Some(prefetched) => (Some(prefetched.buffer), Some(prefetched.details)),
-        None => (None, None),
-    };
-    let setup = async {
-        let selected = request.output_device.clone();
-        let device =
-            tokio::task::spawn_blocking(move || choose_output(selected.as_deref())).await??;
-        let prepared = if let Some(buffer) = buffer
-            && let Ok(Ok(prepared)) = buffer.await
-            && prepared.downloaded.get() != Some(&false)
-        {
-            prepared
-        } else {
-            prepare(&client, directory, &cache, request.song, request.quality).await?
+    let mut job = first;
+    loop {
+        if !job.segment.cancel.is_cancelled() {
+            let producer = loop {
+                if let Some(producer) = output.queue(job.segment.clone()) {
+                    break Some(producer);
+                }
+                tokio::select! {
+                    biased;
+                    _ = control.cancel.cancelled() => return Ok(()),
+                    error = control.failure() => return Err(error),
+                    _ = job.segment.cancel.cancelled() => break None,
+                    _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                }
+            };
+            if let Some(producer) = producer {
+                tokio::spawn(render_job(id, job, producer, output.rate, source.clone()));
+            }
+        }
+        job = tokio::select! {
+            biased;
+            _ = control.cancel.cancelled() => return Ok(()),
+            error = control.failure() => return Err(error),
+            next = jobs.recv() => {
+                let Some(next) = next else { return Ok(()); };
+                next
+            }
         };
-        Ok::<_, anyhow::Error>((device, prepared))
-    };
-    let (
-        device,
-        Prepared {
-            input,
-            stop_download,
-            extension,
-            preview,
-            downloaded,
-        },
-    ) = tokio::select! {
+    }
+}
+
+async fn render_job(
+    id: u64,
+    mut job: DecodeJob,
+    producer: HeapProd<Frame>,
+    rate: u32,
+    source: AudioSourceContext,
+) {
+    let demand = job.demand.take();
+    let segment = &job.segment;
+    segment.finish(render(id, &job, &source, producer, rate, demand).await);
+    tokio::select! {
+        biased;
+        _ = segment.cancel.cancelled() => return,
+        _ = segment.activated.notified() => {}
+    }
+    loop {
+        let delay = segment
+            .drained
+            .get()
+            .map(|when| when.saturating_duration_since(Instant::now()));
+        if delay == Some(Duration::ZERO) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = segment.cancel.cancelled() => return,
+            _ = tokio::time::sleep(delay.unwrap_or(Duration::from_millis(12))) => {}
+        }
+    }
+    let _ = source.events.send(Event::TrackDrained(id)).await;
+}
+
+async fn render(
+    id: u64,
+    job: &DecodeJob,
+    source: &AudioSourceContext,
+    producer: HeapProd<Frame>,
+    rate: u32,
+    demand: Option<MediaDemand>,
+) -> Result<()> {
+    let signal = &job.segment;
+    let request = &job.request;
+    let mut client = source.client.clone();
+    let selected = signal.is_selected();
+    client.transport = client.transport.prioritized(if selected {
+        Priority::Playback
+    } else {
+        Priority::Upcoming
+    });
+    let demand = demand.or_else(|| selected.then(|| client.transport.media_starting()));
+    let Prepared {
+        input,
+        stop_download,
+        extension,
+        preview,
+        downloaded,
+    } = tokio::select! {
+        biased;
         _ = signal.cancel.cancelled() => return Ok(()),
-        result = setup => result?,
+        result = prepare(&client, source.directory.clone(), &source.cache, request.song, request.quality, signal.clone()) => result?,
     };
+    let cached = downloaded.get() == Some(&true);
     let _ = signal.downloaded.set(downloaded);
+    if cached {
+        let _ = source.events.try_send(Event::SourceReady(id));
+    }
     let (position_ms, offset_ms, remaining_ms) = match preview {
         Some(clip) => {
             let position = if (clip.start_ms..clip.end_ms).contains(&request.start_ms) {
@@ -354,12 +476,13 @@ async fn play(
         let signal = signal.clone();
         move || {
             decode(
-                &device,
                 input,
                 extension.as_deref(),
-                offset_ms,
-                remaining_ms,
+                (offset_ms, remaining_ms),
+                rate,
+                producer,
                 &signal,
+                demand,
             )
         }
     });
@@ -376,13 +499,15 @@ async fn play(
 }
 
 fn decode(
-    device: &cpal::Device,
     input: Box<dyn MediaSource>,
     extension: Option<&str>,
-    start_ms: u64,
-    remaining_ms: Option<u64>,
-    signal: &Arc<Signal>,
+    window: (u64, Option<u64>),
+    rate: u32,
+    mut producer: HeapProd<Frame>,
+    signal: &Segment,
+    mut demand: Option<MediaDemand>,
 ) -> Result<()> {
+    let (start_ms, remaining_ms) = window;
     let input = MediaSourceStream::new(input, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = extension {
@@ -419,67 +544,43 @@ fn decode(
         decoder.reset();
     }
 
-    let config = device.default_output_config().map_err(output_failure)?;
-    let rate = config.sample_rate();
-    ensure!(
-        rate > 0 && config.channels() > 0,
-        "音频设备给出的输出格式无效"
-    );
     let mut remaining =
         remaining_ms.map_or(u64::MAX, |ms| ms.saturating_mul(u64::from(rate)) / 1_000);
-    signal.sample_rate.store(rate, Relaxed);
-    let (mut producer, consumer) = HeapRb::<Frame>::new((rate as usize / 4).max(4096)).split();
-    let output_error = Arc::new(OnceLock::new());
-    macro_rules! with_sample {
-        ($sample:ty) => {
-            output::<$sample>(
-                device,
-                config.config(),
-                consumer,
-                signal.clone(),
-                output_error.clone(),
-            )
-        };
-    }
-    let output = match config.sample_format() {
-        SampleFormat::F32 => with_sample!(f32),
-        SampleFormat::F64 => with_sample!(f64),
-        SampleFormat::I8 => with_sample!(i8),
-        SampleFormat::I16 => with_sample!(i16),
-        SampleFormat::I24 => with_sample!(cpal::I24),
-        SampleFormat::I32 => with_sample!(i32),
-        SampleFormat::I64 => with_sample!(i64),
-        SampleFormat::U8 => with_sample!(u8),
-        SampleFormat::U16 => with_sample!(u16),
-        SampleFormat::U24 => with_sample!(cpal::U24),
-        SampleFormat::U32 => with_sample!(u32),
-        SampleFormat::U64 => with_sample!(u64),
-        _ => bail!("音频设备的采样格式不受支持"),
-    }
-    .map_err(output_failure)?;
-    let mut started = false;
     let mut decoded_any = false;
-    let prefill = (rate / 20) as usize;
-    let mut emit = |frames: &[Frame]| -> Result<bool> {
-        for &frame in frames {
-            if remaining == 0 || !enqueue(&mut producer, frame, signal, &output_error) {
-                return Ok(false);
+    let mut priming = prefill_frames(rate);
+    let mut emit = |frames: &[Frame]| {
+        let count = (frames.len() as u64).min(remaining) as usize;
+        let mut frames = &frames[..count];
+        let mut delay = 8;
+        while !frames.is_empty() && !signal.cancel.is_cancelled() {
+            let written = producer.push_slice(frames);
+            if demand.is_some() {
+                priming = priming.saturating_sub(written);
+                if priming == 0 {
+                    demand = None;
+                }
             }
-            decoded_any = true;
-            remaining -= 1;
-            if !started && producer.occupied_len() >= prefill {
-                output.play().map_err(output_failure)?;
-                started = true;
+            decoded_any |= written > 0;
+            frames = &frames[written..];
+            if !frames.is_empty() {
+                std::thread::sleep(Duration::from_millis(if signal.started() {
+                    delay
+                } else {
+                    50
+                }));
+                delay = if written > 0 { 8 } else { (delay * 2).min(48) };
             }
         }
-        Ok(true)
+        remaining -= count as u64;
+        remaining > 0 && !signal.cancel.is_cancelled()
     };
     let mut samples: Vec<f32> = Vec::new();
+    let mut stereo = Vec::new();
     let mut input_rate = 0;
     let mut resampler: Option<StereoResampler> = None;
     let mut layout = Channels::None;
     let mut weights = Vec::new();
-    'packets: while !signal.cancel.is_cancelled() && output_error.get().is_none() {
+    'packets: while !signal.cancel.is_cancelled() {
         let Some(packet) = format
             .next_packet()
             .map_err(|error| decoder_failure(error, "读取音频失败"))?
@@ -502,7 +603,7 @@ fn decode(
         if input_rate != spec.rate() {
             if let Some(old) = &mut resampler {
                 while let Some(frames) = old.tail()? {
-                    if !emit(frames)? {
+                    if !emit(frames) {
                         break 'packets;
                     }
                 }
@@ -532,7 +633,8 @@ fn decode(
             continue;
         }
         skip = None;
-        for sample in samples.chunks_exact(channels).skip(discard) {
+        stereo.clear();
+        stereo.extend(samples.chunks_exact(channels).skip(discard).map(|sample| {
             let frame = if weights.is_empty() {
                 [sample[0], *sample.get(1).unwrap_or(&sample[0])]
             } else {
@@ -543,32 +645,25 @@ fn decode(
                         [left + sample * wl, right + sample * wr]
                     })
             };
-            let frame = frame.map(|sample| if sample.is_finite() { sample } else { 0.0 });
-            let frames = if let Some(resampler) = &mut resampler {
-                resampler.push(frame)?
-            } else {
-                std::slice::from_ref(&frame)
-            };
-            if !emit(frames)? || signal.cancel.is_cancelled() || output_error.get().is_some() {
-                break 'packets;
+            frame.map(|sample| if sample.is_finite() { sample } else { 0.0 })
+        }));
+        if let Some(resampler) = &mut resampler {
+            for &frame in &stereo {
+                let frames = resampler.push(frame)?;
+                if !frames.is_empty() && !emit(frames) {
+                    break 'packets;
+                }
             }
+        } else if !emit(&stereo) {
+            break 'packets;
         }
     }
     if let Some(resampler) = &mut resampler {
         while let Some(frames) = resampler.tail()? {
-            if !emit(frames)? {
+            if !emit(frames) {
                 break;
             }
         }
-    }
-    if decoded_any && !started && !signal.cancel.is_cancelled() {
-        output.play().map_err(output_failure)?;
-    }
-    while !producer.is_empty() && !signal.cancel.is_cancelled() && output_error.get().is_none() {
-        std::thread::sleep(Duration::from_millis(12));
-    }
-    if let Some(error) = output_error.get() {
-        return Err(output_failure(error.clone()));
     }
     ensure!(
         decoded_any || signal.cancel.is_cancelled(),
@@ -628,7 +723,7 @@ fn decoder_failure(error: DecodeFailure, message: &'static str) -> anyhow::Error
     }
 }
 
-fn output_failure(error: cpal::Error) -> anyhow::Error {
+pub(super) fn output_failure(error: cpal::Error) -> anyhow::Error {
     use cpal::ErrorKind;
     eprintln!("Longa: 音频输出：{error}");
     match error.kind() {
@@ -639,78 +734,6 @@ fn output_failure(error: cpal::Error) -> anyhow::Error {
         | ErrorKind::InvalidInput => anyhow!("输出设备暂时无法使用当前音频格式"),
         _ => RestartOutput("音频输出中断").into(),
     }
-}
-
-fn enqueue(
-    producer: &mut HeapProd<[f32; 2]>,
-    frame: [f32; 2],
-    signal: &Signal,
-    output_error: &OnceLock<cpal::Error>,
-) -> bool {
-    loop {
-        if signal.cancel.is_cancelled() || output_error.get().is_some() {
-            return false;
-        }
-        if producer.try_push(frame).is_ok() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn output<T: SizedSample + FromSample<f32>>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    mut buffer: ringbuf::HeapCons<[f32; 2]>,
-    signal: Arc<Signal>,
-    failed: Arc<OnceLock<cpal::Error>>,
-) -> Result<cpal::Stream, cpal::Error> {
-    let channels = usize::from(config.channels);
-    let mut frames = [[0.0; 2]; 128];
-    device.build_output_stream(
-        config,
-        move |samples: &mut [T], _| {
-            let volume = f32::from_bits(signal.volume.load(Relaxed));
-            let paused = signal.paused.load(Relaxed) || signal.cancel.is_cancelled();
-            let silence = T::from_sample(0.0);
-            if paused {
-                samples.fill(silence);
-                signal.buffering.store(false, Relaxed);
-                return;
-            }
-            let convert =
-                |sample: f32| T::from_sample((sample * volume).clamp(-1.0, 1.0 - f32::EPSILON));
-            let mut played = 0;
-            for block in samples.chunks_mut(channels * frames.len()) {
-                let read = buffer.pop_slice(&mut frames[..block.len() / channels]);
-                played += read;
-                block[read * channels..].fill(silence);
-                for (output, &[left, right]) in block[..read * channels]
-                    .chunks_exact_mut(channels)
-                    .zip(&frames[..read])
-                {
-                    if channels == 1 {
-                        output[0] = convert((left + right) * 0.5);
-                        continue;
-                    }
-                    output[0] = convert(left);
-                    output[1] = convert(right);
-                    output[2..].fill(silence);
-                }
-            }
-            signal.frames.fetch_add(played as u64, Relaxed);
-            signal.buffering.store(played == 0, Relaxed);
-        },
-        move |error| {
-            if !matches!(
-                error.kind(),
-                cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
-            ) {
-                failed.set(error).ok();
-            }
-        },
-        None,
-    )
 }
 
 struct LocalBuffer(StreamDownload<TempStorageProvider>);
@@ -741,6 +764,7 @@ struct MediaRequest {
     cache: AudioCache,
     key: String,
     source: AudioSource,
+    segment: Arc<Segment>,
 }
 
 type DataStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
@@ -779,8 +803,12 @@ impl HttpMedia {
                 .unwrap_or_default();
             headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
         }
-        let reply = request
-            .transport
+        let transport = if request.segment.is_selected() {
+            request.transport.prioritized(Priority::Playback)
+        } else {
+            request.transport.clone()
+        };
+        let reply = transport
             .get(Resource::Media, request.url.clone(), headers)
             .await?;
         let status = reply.response.status();

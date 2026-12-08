@@ -851,6 +851,7 @@ struct SearchQuery {
 async fn search(
     State(web): State<Web>,
     Query(query): Query<SearchQuery>,
+    headers: HeaderMap,
 ) -> WebResult<Json<Value>> {
     let text = query.q.trim();
     if text.is_empty() || text.chars().count() > 120 {
@@ -862,7 +863,21 @@ async fn search(
     if query.offset >= MAX_SEARCH_RESULTS || !query.offset.is_multiple_of(SEARCH_LIMIT) {
         return Err(WebError(StatusCode::BAD_REQUEST, "搜索页码无效".into()));
     }
-    let (results, next) = web.netease.search(text, query.kind, query.offset).await?;
+    let mut client = web.netease.clone();
+    let _permit = if is_prefetch(&headers) {
+        client.transport = client
+            .transport
+            .prioritized(crate::network::Priority::Prefetch);
+        Some(
+            client
+                .transport
+                .prefetch(crate::network::Resource::Api)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let (results, next) = client.search(text, query.kind, query.offset).await?;
     let items = match results {
         SearchItems::Songs(songs) => {
             json!(songs.iter().map(|item| web.track(item)).collect::<Vec<_>>())
@@ -891,7 +906,22 @@ async fn library(
     State(web): State<Web>,
     Path(kind): Path<String>,
     Query(page): Query<Page>,
+    headers: HeaderMap,
 ) -> WebResult<Json<Value>> {
+    let background = is_prefetch(&headers) && !page.refresh;
+    let (library, _permit) = if background {
+        (
+            web.library.prefetched(),
+            Some(
+                web.netease
+                    .transport
+                    .prefetch(crate::network::Resource::Api)
+                    .await?,
+            ),
+        )
+    } else {
+        (web.library.clone(), None)
+    };
     let offset = page.offset.unwrap_or_default();
     let catalog = match kind.as_str() {
         "podcasts" => Some((CatalogKind::Podcasts, 30)),
@@ -902,7 +932,7 @@ async fn library(
         _ => None,
     };
     if let Some((catalog, limit)) = catalog {
-        let result = web.library.catalog(catalog, offset, page.refresh).await?;
+        let result = library.catalog(catalog, offset, page.refresh).await?;
         let items: Vec<_> = result
             .data
             .items
@@ -917,7 +947,7 @@ async fn library(
     let source = parse_source(&kind, page.id.as_deref())?;
     if let Source::Artist(id) = source {
         validate_artist_offset(offset)?;
-        let result = web.library.artist_tracks(id, offset, page.refresh).await?;
+        let result = library.artist_tracks(id, offset, page.refresh).await?;
         let items: Vec<_> = result
             .data
             .items
@@ -930,7 +960,7 @@ async fn library(
             "revision": result.revision, "refreshing": result.refreshing, "refresh_error": result.error}),
         ));
     }
-    let result = web.library.tracks(&source, page.refresh).await?;
+    let result = library.tracks(&source, page.refresh).await?;
     let tracks = &result.data;
     let limit = offset.saturating_add(75);
     let items: Vec<_> = tracks
@@ -950,10 +980,16 @@ async fn artwork(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> WebResult<Response> {
+    let transport = &web.netease.transport;
+    let transport = if is_prefetch(&headers) {
+        transport.prioritized(crate::network::Priority::Prefetch)
+    } else {
+        transport.clone()
+    };
     let image = web
         .library
         .artwork
-        .get(&id, &web.netease.transport)
+        .get(&id, &transport)
         .await?
         .ok_or_else(|| WebError(StatusCode::NOT_FOUND, "找不到封面".into()))?;
     let mut response = cached_asset(
@@ -967,6 +1003,12 @@ async fn artwork(
         .headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Authorization"));
     Ok(response)
+}
+
+fn is_prefetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-longa-prefetch")
+        .is_some_and(|value| value == "1")
 }
 
 async fn lyrics(

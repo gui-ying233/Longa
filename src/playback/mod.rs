@@ -7,11 +7,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rand::seq::SliceRandom;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 pub mod audio;
 mod cache;
+mod output;
 mod resample;
 
 use crate::{
@@ -24,15 +25,19 @@ use crate::{
     storage::Storage,
 };
 
-use self::audio::{Active, PlaybackRequest, Prefetched};
+use self::audio::{Active, OutputRequest, PlaybackRequest};
 use self::cache::AudioCache;
+use self::output::Segment;
 
 pub enum Action {
     Play(Source, Arc<Vec<Media>>, usize),
     Toggle,
+    SetPlaying(bool),
+    Stop,
     Next,
     Previous,
     Seek(u64),
+    MediaSeek(u64),
     Volume(f32),
     VolumeStep(f32),
     ToggleMute,
@@ -62,6 +67,7 @@ pub struct Player {
     commands: mpsc::Sender<Request>,
     changes: watch::Receiver<Playback>,
     likes: Arc<std::sync::Mutex<LikeState>>,
+    likes_changed: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -103,6 +109,7 @@ impl Player {
         let (audio_tx, receive_audio) = mpsc::channel(16);
         let (async_tx, receive_async) = mpsc::channel(16);
         let likes = Arc::new(std::sync::Mutex::new(LikeState::default()));
+        let likes_changed = Arc::new(Notify::new());
         let audio_cache = AudioCache::new(storage.audio_cache_dir());
         let actor = Actor {
             storage,
@@ -116,6 +123,7 @@ impl Player {
             audio_tx,
             async_tx,
             likes: likes.clone(),
+            likes_changed: likes_changed.clone(),
             audio: None,
             upcoming: None,
             epoch: 0,
@@ -131,12 +139,15 @@ impl Player {
             retry_at: None,
             retry_count: 0,
             last_audio_progress: Instant::now(),
+            audio_elapsed: 0,
+            paused_since: None,
         };
         tokio::spawn(actor.run(receive_commands, receive_audio, receive_async));
         Self {
             commands,
             changes,
             likes,
+            likes_changed,
         }
     }
 
@@ -165,7 +176,16 @@ impl Player {
         } else {
             cache.ids.remove(&track);
         }
+        drop(cache);
+        self.likes_changed.notify_one();
     }
+}
+
+struct Upcoming {
+    index: usize,
+    song: u64,
+    segment: Arc<Segment>,
+    _details: AbortOnDropHandle<()>,
 }
 
 struct Actor {
@@ -180,8 +200,9 @@ struct Actor {
     audio_tx: mpsc::Sender<audio::Event>,
     async_tx: mpsc::Sender<AsyncEvent>,
     likes: Arc<std::sync::Mutex<LikeState>>,
+    likes_changed: Arc<Notify>,
     audio: Option<Active>,
-    upcoming: Option<Prefetched>,
+    upcoming: Option<Upcoming>,
     epoch: u64,
     feed_epoch: u64,
     feed_pending: bool,
@@ -195,6 +216,8 @@ struct Actor {
     retry_at: Option<Instant>,
     retry_count: usize,
     last_audio_progress: Instant,
+    audio_elapsed: u64,
+    paused_since: Option<Instant>,
 }
 
 impl Actor {
@@ -219,8 +242,9 @@ impl Actor {
                     let _ = reply.send(result);
                     if quit { return; }
                 }
-                Some(event) = audio_events.recv() => self.audio_finished(event),
+                Some(event) = audio_events.recv() => self.audio_event(event),
                 Some(event) = async_events.recv() => self.resolve(event),
+                _ = self.likes_changed.notified() => self.publish(),
                 Ok(()) = account.changed() => {
                     let id = *account.borrow_and_update();
                     self.audio_cache.reset_access();
@@ -229,28 +253,29 @@ impl Actor {
                     }
                     self.refresh_account(id);
                 }
-                _ = ticks.tick() => {
-                    let was_liked = self.state.liked;
-                    self.update_liked();
+                _ = ticks.tick(), if self.audio.is_some() || self.retry_at.is_some() => {
+                    self.settle_handoff(false);
                     if self.retry_at.is_some_and(|deadline| deadline <= Instant::now()) {
                         self.start();
                         self.publish();
                     } else if self.audio.is_some() {
                         let previous_preview = self.state.preview;
                         self.read_clock();
-                        if self.state.status != Status::Paused {
+                        if self.paused_since.is_some_and(|paused| paused.elapsed() >= Duration::from_secs(20)) {
+                            self.drop_audio();
+                            self.save();
+                            self.publish();
+                        } else if self.state.status != Status::Paused {
                             if self.last_audio_progress.elapsed() >= Duration::from_secs(45) {
                                 self.schedule_recovery(Interrupted::with_message("播放连接超时"));
                             }
                             if self.last_saved.elapsed() >= Duration::from_secs(5) {
-                                self.save();
+                                self.checkpoint();
                             }
                             self.publish();
-                        } else if previous_preview != self.state.preview || was_liked != self.state.liked {
+                        } else if previous_preview != self.state.preview {
                             self.publish();
                         }
-                    } else if was_liked != self.state.liked {
-                        self.publish();
                     }
                     self.prefetch_next();
                 }
@@ -259,6 +284,22 @@ impl Actor {
     }
 
     fn apply(&mut self, action: Action) -> Result<()> {
+        let discard = matches!(
+            action,
+            Action::Play(..)
+                | Action::Previous
+                | Action::Seek(_)
+                | Action::MediaSeek(_)
+                | Action::Stop
+                | Action::CycleMode
+                | Action::Settings {
+                    reconnect: true,
+                    ..
+                }
+                | Action::Settings { restart: true, .. }
+                | Action::Quit
+        );
+        self.settle_handoff(discard);
         match action {
             Action::Play(source, items, index) => {
                 ensure!(index < items.len(), "曲目已更新，请刷新列表");
@@ -275,6 +316,20 @@ impl Actor {
                 self.skip_budget = 0;
                 self.select(index, false, true);
             }
+            Action::SetPlaying(playing) => {
+                if playing != (self.state.status != Status::Paused) {
+                    self.apply(Action::Toggle)?;
+                }
+            }
+            Action::Stop => {
+                self.read_clock();
+                self.cancel_feed();
+                self.drop_audio();
+                self.state.status = Status::Paused;
+                self.state.media_active = false;
+                self.state.error = None;
+                self.save();
+            }
             Action::Toggle => {
                 self.state.error = None;
                 if self.waiting_for_feed {
@@ -290,9 +345,11 @@ impl Actor {
                     self.state.status = Status::Paused;
                     if let Some(audio) = &self.audio {
                         audio.pause(true);
+                        self.paused_since = Some(Instant::now());
                     }
                     self.save();
                 } else if let Some(audio) = &self.audio {
+                    self.paused_since = None;
                     self.state.status = Status::Playing;
                     self.last_audio_progress = Instant::now();
                     audio.pause(false);
@@ -342,12 +399,17 @@ impl Actor {
                 }
                 self.save();
             }
+            Action::MediaSeek(ms) => {
+                self.apply(Action::Seek(
+                    self.state.playable_bounds().0.saturating_add(ms),
+                ))?;
+            }
             Action::Volume(volume) => self.set_volume(volume)?,
             Action::VolumeStep(delta) => self.set_volume(self.state.volume.0 + delta)?,
             Action::ToggleMute => {
                 self.state.muted = !self.state.muted;
                 if let Some(audio) = &self.audio {
-                    audio.volume(self.effective_volume());
+                    audio.volume(self.effective_volume(), true);
                 }
             }
             Action::CycleMode => {
@@ -398,7 +460,7 @@ impl Actor {
                         self.state.status = Status::Paused;
                     }
                 } else if let Some(audio) = &self.audio {
-                    audio.volume(self.effective_volume());
+                    audio.volume(self.effective_volume(), false);
                 }
             }
             Action::Quit => {
@@ -417,25 +479,24 @@ impl Actor {
             .change_settings(|settings| settings.volume = volume)?;
         self.state.volume = volume;
         if let Some(audio) = &self.audio {
-            audio.volume(self.effective_volume());
+            audio.volume(self.effective_volume(), false);
         }
         Ok(())
     }
 
     fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.settle_handoff(true);
         self.storage
             .change_settings(|settings| settings.mode = mode)?;
         self.state.mode = mode;
         self.shuffle.clear();
         self.history.clear();
-        self.upcoming = None;
         Ok(())
     }
 
     fn read_clock(&mut self) {
         if let Some(audio) = &self.audio {
             if let Some(position) = audio.position() {
-                let last_position = self.state.position_ms;
                 self.state.preview = position.preview;
                 let (_, end) = self.state.playable_bounds();
                 self.state.position_ms = if end == 0 {
@@ -443,7 +504,8 @@ impl Actor {
                 } else {
                     position.position_ms.min(end)
                 };
-                if self.state.position_ms != last_position {
+                if position.elapsed_ms != self.audio_elapsed {
+                    self.audio_elapsed = position.elapsed_ms;
                     self.last_audio_progress = Instant::now();
                     if position.elapsed_ms >= 5_000 {
                         self.retry_count = 0;
@@ -470,25 +532,28 @@ impl Actor {
         };
         self.audio = None;
         self.retry_at = None;
+        self.paused_since = None;
+        self.audio_elapsed = 0;
         self.last_audio_progress = Instant::now();
         self.epoch = self.epoch.wrapping_add(1);
         let preferences = self.storage.settings();
-        let prefetched = self.upcoming.take_if(|next| next.song == track.id);
         self.audio = Some(Active::start(
+            OutputRequest {
+                id: self.epoch,
+                volume: self.effective_volume(),
+                device: preferences.output_device.map(|device| device.id),
+            },
             PlaybackRequest {
-                epoch: self.epoch,
                 song: track.id,
                 start_ms: self.state.position_ms,
-                volume: self.effective_volume(),
                 quality: preferences.quality,
-                output_device: preferences.output_device.map(|device| device.id),
             },
             self.netease.clone(),
             self.directory.clone(),
             self.audio_cache.clone(),
             self.audio_tx.clone(),
-            prefetched,
         ));
+        self.state.media_active = true;
         self.state.status = if self.retry_count > 0 {
             Status::Recovering
         } else {
@@ -523,19 +588,35 @@ impl Actor {
     }
 
     fn select(&mut self, index: usize, remember: bool, play: bool) {
-        self.drop_audio();
+        let pending = self.upcoming.take().filter(|next| {
+            (play || next.segment.started())
+                && next.index == index
+                && self
+                    .queue
+                    .items
+                    .get(index)
+                    .is_some_and(|track| track.id == next.song)
+        });
+        if let (Some(audio), Some(pending)) = (&mut self.audio, pending) {
+            audio.adopt(pending.segment);
+            if play {
+                self.paused_since = None;
+                audio.pause(false);
+            }
+            self.audio_elapsed = 0;
+            self.last_audio_progress = Instant::now();
+        } else {
+            self.drop_audio();
+        }
         self.retry_count = 0;
-        if remember && let Some(previous) = self.queue.index.filter(|previous| *previous != index) {
+        if remember
+            && self.state.mode == Mode::Shuffle
+            && let Some(previous) = self.queue.index.filter(|previous| *previous != index)
+        {
             self.history.push(previous);
         }
         self.queue.index = Some(index);
         self.state.track = self.queue.items.get(index).cloned();
-        self.upcoming = self.upcoming.take().filter(|next| {
-            self.state
-                .track
-                .as_ref()
-                .is_some_and(|track| track.id == next.song)
-        });
         self.state.position_ms = 0;
         self.state.preview = None;
         self.state.error = None;
@@ -546,7 +627,15 @@ impl Actor {
             .as_ref()
             .map_or(0, |track| track.duration_ms);
         if play {
-            self.start();
+            if self.audio.is_some() {
+                self.state.status = Status::Buffering;
+                self.read_clock();
+                self.prefetch_feed();
+            } else {
+                self.start();
+            }
+        } else if self.audio.is_some() {
+            self.read_clock();
         }
         self.prefetch_lyrics();
         self.save();
@@ -580,8 +669,10 @@ impl Actor {
     }
 
     fn drop_audio(&mut self) {
+        self.upcoming = None;
         self.audio = None;
         self.retry_at = None;
+        self.paused_since = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -590,6 +681,9 @@ impl Actor {
             return;
         }
         if let Some(next) = self.next_index(natural) {
+            if natural && self.audio.is_some() {
+                self.stage(next);
+            }
             if self.feed_source().is_none() && self.state.mode == Mode::Shuffle {
                 self.shuffle.pop();
             }
@@ -603,6 +697,7 @@ impl Actor {
         } else if natural {
             self.drop_audio();
             self.state.status = Status::Paused;
+            self.state.media_active = false;
             let (_, end) = self.state.playable_bounds();
             if end > 0 {
                 self.state.position_ms = end;
@@ -639,50 +734,82 @@ impl Actor {
     }
 
     fn prefetch_next(&mut self) {
-        if self.state.status != Status::Playing
+        if !matches!(self.state.status, Status::Playing | Status::Buffering)
             || !self.audio.as_ref().is_some_and(Active::downloaded)
         {
             return;
         }
-        let next = self
-            .next_index(true)
-            .and_then(|index| self.queue.items.get(index))
-            .filter(|next| {
-                self.state
-                    .track
-                    .as_ref()
-                    .is_none_or(|track| track.id != next.id)
-            });
-        let Some(next) = next else {
-            self.upcoming = None;
+        if let Some(index) = self.next_index(true) {
+            self.stage(index);
+        }
+    }
+
+    fn stage(&mut self, index: usize) {
+        let (Some(audio), Some(track)) = (&self.audio, self.queue.items.get(index)) else {
             return;
         };
-        let song = next.id;
-        if self.upcoming.as_ref().is_some_and(|next| next.song == song) {
-            return;
+        if let Some(upcoming) = &self.upcoming {
+            if upcoming.index == index && upcoming.song == track.id {
+                return;
+            }
+            if !upcoming.segment.cancel_pending() {
+                return;
+            }
         }
-        let client = self.netease.clone();
-        let directory = self.directory.clone();
-        let cache = self.audio_cache.clone();
-        let quality = self.storage.settings().quality;
-        let library = self.library.clone();
-        let track = next.clone();
-        self.upcoming = Some(Prefetched {
+        let song = track.id;
+        let Some(segment) = audio.stage(PlaybackRequest {
             song,
-            buffer: AbortOnDropHandle::new(tokio::spawn(async move {
-                audio::prepare(&client, directory, &cache, song, quality).await
-            })),
-            details: AbortOnDropHandle::new(tokio::spawn(async move {
+            start_ms: 0,
+            quality: self.storage.settings().quality,
+        }) else {
+            return;
+        };
+        let library = self.library.clone();
+        let track = track.clone();
+        self.upcoming = Some(Upcoming {
+            index,
+            song,
+            segment,
+            _details: AbortOnDropHandle::new(tokio::spawn(async move {
                 library.prefetch_details(&track).await;
             })),
         });
     }
 
-    fn audio_finished(&mut self, audio::Event::Finished(epoch, result): audio::Event) {
-        if epoch != self.epoch {
+    fn settle_handoff(&mut self, discard: bool) {
+        let Some(upcoming) = &self.upcoming else {
+            return;
+        };
+        if discard && upcoming.segment.cancel_pending() {
+            self.upcoming = None;
+        } else if upcoming.segment.started() {
+            let index = upcoming.index;
+            if self.feed_source().is_none() && self.state.mode == Mode::Shuffle {
+                self.shuffle.pop();
+            }
+            self.skip_budget = 4;
+            self.select(index, true, self.state.status != Status::Paused);
+        }
+    }
+
+    fn audio_event(&mut self, event: audio::Event) {
+        let (id, output_error) = match event {
+            audio::Event::TrackDrained(id) | audio::Event::SourceReady(id) => (id, None),
+            audio::Event::OutputFailed(id, error) => (id, Some(error)),
+        };
+        if self.audio.as_ref().is_none_or(|audio| audio.id() != id) {
             return;
         }
+        self.settle_handoff(false);
         self.read_clock();
+        let result = output_error
+            .map(Err)
+            .or_else(|| self.audio.as_ref()?.result());
+        let Some(result) = result else {
+            self.publish();
+            self.prefetch_next();
+            return;
+        };
         if let Err(error) = &result
             && (error.is::<Interrupted>() || error.is::<audio::RestartOutput>())
         {
@@ -691,14 +818,14 @@ impl Actor {
             return;
         }
         let paused = self.state.status == Status::Paused;
-        self.drop_audio();
         match result {
             Ok(()) if !paused => {
                 self.skip_budget = 4;
                 self.advance(true);
             }
-            Ok(()) => {}
+            Ok(()) => self.drop_audio(),
             Err(error) => {
+                self.drop_audio();
                 self.state.status = Status::Paused;
                 self.state.error = Some(error.to_string());
                 if self.skip_budget > 0 && error.is::<MediaUnavailable>() {
@@ -830,6 +957,7 @@ impl Actor {
         self.state.duration_ms = 0;
         self.state.preview = None;
         self.state.status = Status::Paused;
+        self.state.media_active = false;
         self.state.error = None;
         if self.state.mode == Mode::Heart {
             let _ = self.set_mode(Mode::Order);
@@ -969,10 +1097,29 @@ impl Actor {
     }
 
     fn persist(&mut self) -> Result<()> {
-        self.queue.position_ms = self.state.position_ms;
-        self.queue.preview = self.state.preview;
-        self.storage.save_playback(&self.queue)?;
+        self.queue.revision = 0;
+        let mut queue = self.queue.clone();
+        queue.revision = rand::random::<u64>().max(1);
+        queue.position_ms = self.state.position_ms;
+        queue.preview = self.state.preview;
+        self.storage.save_playback(&queue)?;
+        self.queue = queue;
         self.last_saved = Instant::now();
         Ok(())
+    }
+
+    fn checkpoint(&mut self) {
+        if self.queue.revision == 0 {
+            self.save();
+            return;
+        }
+        self.last_saved = Instant::now();
+        if let Err(error) = self.storage.save_playhead(
+            self.queue.revision,
+            self.state.position_ms,
+            self.state.preview,
+        ) {
+            eprintln!("Longa: {error:#}");
+        }
     }
 }

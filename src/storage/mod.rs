@@ -6,9 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::model::{SavedPlayback, Settings};
+use crate::model::{Preview, SavedPlayback, Settings};
 
 pub mod credentials;
 
@@ -16,6 +16,13 @@ pub mod credentials;
 pub struct Storage {
     root: PathBuf,
     settings: Arc<Mutex<Settings>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Playhead {
+    revision: u64,
+    position_ms: u64,
+    preview: Option<Preview>,
 }
 
 impl Storage {
@@ -61,11 +68,36 @@ impl Storage {
     }
 
     pub fn playback(&self) -> SavedPlayback {
-        read_json(&self.root.join("playback.json")).unwrap_or_default()
+        let mut playback: SavedPlayback =
+            read_json(&self.root.join("playback.json")).unwrap_or_default();
+        if playback.revision != 0
+            && let Some(playhead) = read_json::<Playhead>(&self.root.join("playhead.json"))
+            && playhead.revision == playback.revision
+        {
+            playback.position_ms = playhead.position_ms;
+            playback.preview = playhead.preview;
+        }
+        playback
     }
 
     pub fn save_playback(&self, playback: &SavedPlayback) -> Result<()> {
         self.save("playback.json", playback)
+    }
+
+    pub fn save_playhead(
+        &self,
+        revision: u64,
+        position_ms: u64,
+        preview: Option<Preview>,
+    ) -> Result<()> {
+        self.save(
+            "playhead.json",
+            &Playhead {
+                revision,
+                position_ms,
+                preview,
+            },
+        )
     }
 
     pub fn library_cache<T: DeserializeOwned>(&self, key: &str) -> Option<T> {

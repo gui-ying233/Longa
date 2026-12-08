@@ -215,6 +215,7 @@ pub struct Preview {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SavedPlayback {
+    pub revision: u64,
     pub account_id: Option<u64>,
     pub source: Option<Source>,
     pub items: Arc<Vec<Media>>,
@@ -247,6 +248,7 @@ pub struct Playback {
     pub liked: bool,
     pub error: Option<String>,
     pub source: Option<Source>,
+    pub media_active: bool,
 }
 
 impl Playback {

@@ -34,7 +34,7 @@ notice.setAttribute('role', 'status')
 const seekRow = el('div', 'seek-row')
 const elapsed = el('time', '', '0:00')
 const duration = el('time', '', '0:00')
-const seek = range('播放进度', 1, 1000)
+const seek = range('播放进度', 1, 1)
 seekRow.append(elapsed, seek, duration)
 
 const controls = el('div', 'controls')
@@ -91,6 +91,7 @@ let displayedPlay: boolean | undefined
 let displayedMute: boolean | undefined
 let noticeOverride = ''
 let pendingSeek = false
+let seekAnimation = 0
 let volumeTimer: number | undefined
 let volumeDraft: number | undefined
 let sendingVolume = false
@@ -124,7 +125,8 @@ function changeIcon(control: HTMLButtonElement, icon: Glyph, animate: boolean): 
 }
 
 function update(state: Playback): void {
-  const wasLoggedIn = playback.profile?.id
+  const prior = playback
+  const wasLoggedIn = prior.profile?.id
   playback = state
   const track = state.track
   const lyricId = paired && track?.kind === 'song' ? track.id : undefined
@@ -161,7 +163,15 @@ function update(state: Playback): void {
   seek.max = String(Math.max(start + 1, end))
   seek.setAttribute('aria-label', state.preview ? '试听进度' : '播放进度')
   duration.textContent = time(end - start)
-  if (!pendingSeek) seek.value = String(state.position_ms)
+  if (!pendingSeek) {
+    const sameTrack = trackKey(prior.track) === trackKey(track)
+    const sameState = sameTrack && prior.status === state.status &&
+      (prior.preview?.start_ms ?? 0) === start && (prior.preview?.end_ms ?? prior.duration_ms) === end
+    if (!sameState || state.position_ms !== prior.position_ms || !seekAnimation) {
+      const delta = state.position_ms - prior.position_ms
+      setProgress(state.position_ms, sameState && state.status === 'playing' && delta > 0 && delta <= 800)
+    }
+  }
   updateSeekTime()
   if (volumeDraft === undefined) volume.value = String(Math.round(state.volume * 100))
   volume.setAttribute('aria-valuetext', volume.value + '%')
@@ -267,19 +277,59 @@ heart.addEventListener('click', () => {
 function updateSeekTime(): void {
   const current = time(Number(seek.value) - Number(seek.min))
   if (elapsed.textContent !== current) elapsed.textContent = current
-  seek.setAttribute('aria-valuetext', current + ' / ' + duration.textContent)
+  const value = current + ' / ' + duration.textContent
+  if (seek.getAttribute('aria-valuetext') !== value) seek.setAttribute('aria-valuetext', value)
 }
 
+function setProgress(position: number, smooth = false): void {
+  cancelAnimationFrame(seekAnimation)
+  seekAnimation = 0
+  const from = seek.valueAsNumber
+  if (!smooth || seek.disabled || motion.matches || document.hidden || from >= position) {
+    seek.valueAsNumber = position
+    return
+  }
+  const start = performance.now()
+  const step = (now: number) => {
+    const fraction = Math.max(0, Math.min(1, (now - start) / 150))
+    seek.valueAsNumber = Math.round(from + (position - from) * fraction)
+    updateSeekTime()
+    seekAnimation = fraction < 1 ? requestAnimationFrame(step) : 0
+  }
+  seekAnimation = requestAnimationFrame(step)
+}
+
+function settleProgress(): void {
+  if (seekAnimation && !pendingSeek) {
+    setProgress(playback.position_ms)
+    updateSeekTime()
+  }
+}
+
+motion.addEventListener('change', settleProgress)
+document.addEventListener('visibilitychange', settleProgress)
 seek.addEventListener('input', () => {
+  cancelAnimationFrame(seekAnimation)
+  seekAnimation = 0
   pendingSeek = true
   updateSeekTime()
 })
-seek.addEventListener('change', () => {
+function sendSeek(): void {
   const position_ms = Number(seek.value)
   void control({ type: 'seek', position_ms }).finally(() => {
     pendingSeek = false
     update(playback)
   })
+}
+seek.addEventListener('change', sendSeek)
+seek.addEventListener('keydown', event => {
+  const direction = ['ArrowUp', 'ArrowRight'].includes(event.key) ? 1
+    : ['ArrowDown', 'ArrowLeft'].includes(event.key) ? -1 : 0
+  if (!direction || event.altKey || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  seek.valueAsNumber += direction * 1_000
+  seek.dispatchEvent(new Event('input'))
+  sendSeek()
 })
 volume.addEventListener('input', () => {
   window.clearTimeout(volumeTimer)
@@ -638,9 +688,9 @@ function searchPage(signal: AbortSignal): HTMLElement {
   if (kind === 'songs') watchRows(list)
   let next: number | null = 0
   let loading = false
-  const pages = prefetchPages(signal, offset => {
+  const pages = prefetchPages(signal, (offset, _, requestSignal, priority) => {
     const search = new URLSearchParams({ q: query, kind, offset: String(offset) })
-    return api<Pick<ResultPage<Track | Collection>, 'items' | 'next'>>('/search?' + search, undefined, signal)
+    return api<Pick<ResultPage<Track | Collection>, 'items' | 'next'>>('/search?' + search, undefined, requestSignal, priority)
   })
   const watchEnd = watchListEnd(list, signal, () => { void load() })
   retry.addEventListener('click', () => { void load() })
@@ -684,33 +734,39 @@ function searchPage(signal: AbortSignal): HTMLElement {
 }
 
 function prefetchPages<T extends { items: { artwork: string | null }[] }>(
-  signal: AbortSignal, request: (offset: number, force?: boolean) => Promise<T>,
+  signal: AbortSignal, request: (offset: number, force: boolean, signal: AbortSignal, priority?: RequestPriority) => Promise<T>,
   withArtwork = true,
 ): { prefetch(offset: number | null): void; read(offset: number, force?: boolean): Promise<T> } {
-  let pending: { offset: number; result: Promise<T | undefined> } | undefined
+  let pending: { offset: number; work: AbortController; page?: T } | undefined
+  function cancel(): void {
+    pending?.work.abort()
+    pending = undefined
+  }
+  signal.addEventListener('abort', cancel, { once: true })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cancel()
+  }, { signal })
   return {
     prefetch(offset) {
-      if (offset === null || signal.aborted) {
-        pending = undefined
-        return
-      }
-      if (pending?.offset === offset) return
-      const result = request(offset).then(page => {
-        const current = () => !signal.aborted && pending?.result === result
-        if (withArtwork && current()) prefetchArtwork(page.items, current)
-        return page
-      }, () => undefined)
-      pending = { offset, result }
-    },
-    async read(offset, force) {
-      if (pending?.offset === offset) {
-        if (force) pending = undefined
-        else {
-          const page = await pending.result
-          if (page) return page
+      if (pending?.offset === offset || signal.aborted) return
+      cancel()
+      if (offset === null || document.hidden) return
+      const work = new AbortController()
+      const entry: NonNullable<typeof pending> = { offset, work }
+      pending = entry
+      void request(offset, false, work.signal, 'low').then(page => {
+        if (!work.signal.aborted) {
+          entry.page = page
+          if (withArtwork) prefetchArtwork(page.items, work.signal)
         }
+      }, () => { if (pending === entry) cancel() })
+    },
+    async read(offset, force = false) {
+      if (pending?.offset === offset) {
+        if (!force && pending.page) return pending.page
+        cancel()
       }
-      return request(offset, force)
+      return request(offset, force, signal)
     },
   }
 }
@@ -883,11 +939,11 @@ function paged<T extends { artwork: string | null }>(
   })
   refreshList = () => { void refresh(false) }
 
-  function request(offset: number, force = false) {
+  function request(offset: number, force = false, requestSignal = signal, priority?: RequestPriority) {
     const query = new URLSearchParams({ offset: String(offset) })
     if (id) query.set('id', id)
     if (force) query.set('refresh', 'true')
-    return api<ResultPage<T>>('/library/' + source + '?' + query, undefined, signal)
+    return api<ResultPage<T>>('/library/' + source + '?' + query, undefined, requestSignal, priority)
   }
 
   function indicators() {

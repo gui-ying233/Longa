@@ -86,6 +86,11 @@ impl Artwork {
         if !is_key(key) {
             return Ok(None);
         }
+        let _permit = if transport.is_prefetch() {
+            Some(transport.prefetch(Resource::Artwork).await?)
+        } else {
+            None
+        };
         let fetch = {
             let mut fetching = self.0.fetching.lock().unwrap();
             fetching.retain(|_, entry| entry.strong_count() != 0);

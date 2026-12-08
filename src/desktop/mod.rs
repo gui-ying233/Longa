@@ -26,6 +26,7 @@ use crate::{
 mod autostart;
 pub mod browser;
 pub mod lyrics;
+pub mod media;
 pub mod update;
 
 #[derive(Clone)]
@@ -54,11 +55,13 @@ pub struct Controller {
     desktop: Desktop,
     storage: Storage,
     player: Player,
+    library: Library,
     io: Handle,
     registered: Bindings,
     shortcut_error: Option<String>,
     lyrics: Option<lyrics::Window>,
     latest: Option<lyrics::Frame>,
+    media: Option<media::Session>,
 }
 
 impl Desktop {
@@ -97,18 +100,20 @@ impl Controller {
         io.spawn(follow_lyrics(
             desktop.clone(),
             player.subscribe(),
-            library,
+            library.clone(),
             desktop.subscribe_lyrics_visibility(),
         ));
         Self {
             desktop,
             storage,
             player,
+            library,
             io,
             registered: Bindings::default(),
             shortcut_error: None,
             lyrics: None,
             latest: None,
+            media: None,
         }
     }
 
@@ -124,6 +129,32 @@ impl Controller {
         {
             eprintln!("Longa: 桌面歌词：{error:#}");
         }
+    }
+
+    pub fn initialize_media(&mut self, hwnd: Option<*mut std::ffi::c_void>) {
+        match media::Session::new(hwnd, self.player.clone(), self.io.clone()) {
+            Ok(session) => {
+                self.media = Some(session);
+                self.io.spawn(media::follow(
+                    self.desktop.clone(),
+                    self.player.subscribe(),
+                    self.library.clone(),
+                ));
+            }
+            Err(error) => eprintln!("Longa: 系统媒体会话：{error:#}"),
+        }
+    }
+
+    pub fn media(&mut self, update: media::Update) {
+        if let Some(session) = &mut self.media
+            && let Err(error) = session.update(update)
+        {
+            eprintln!("Longa: 系统媒体会话：{error:#}");
+        }
+    }
+
+    pub fn close_media(&mut self) {
+        drop(self.media.take());
     }
 
     pub fn handle(
