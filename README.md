@@ -6,4 +6,4 @@
 	<img src="./web/public/longa-light.png" alt="Longa">
 </picture>
 
-另一个极简网易云第三方客户端，
+另一个极简网易云第三方客户端
