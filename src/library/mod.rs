@@ -23,6 +23,7 @@ use self::netease::{Catalog, CatalogKind, Netease, SignInRequired};
 const FRESH: Duration = Duration::from_secs(75);
 const LYRIC_FRESH: Duration = Duration::from_secs(7 * 86_400);
 const BACKOFF: Duration = Duration::from_secs(15);
+const LIKE_SYNC_GRACE: Duration = Duration::from_secs(30);
 const MAX_MEMORY_ENTRIES: usize = 64;
 
 #[derive(Clone)]
@@ -73,6 +74,13 @@ struct Entry {
     error: Option<String>,
     attempt: u64,
     changed: watch::Sender<()>,
+    recent_likes: Vec<LikeChange>,
+}
+
+struct LikeChange {
+    media: Media,
+    liked: bool,
+    until: Instant,
 }
 
 impl Library {
@@ -273,6 +281,7 @@ impl Library {
             error: None,
             attempt: 0,
             changed: watch::channel(()).0,
+            recent_likes: Vec::new(),
         });
         entry.used = Instant::now();
         entry
@@ -290,7 +299,8 @@ impl Library {
                 let attempt = entry.attempt;
                 let library = self.clone();
                 let key = key.clone();
-                tokio::spawn(async move { library.refresh(key, attempt).await });
+                let previous = entry.snapshot.clone();
+                tokio::spawn(async move { library.refresh(key, attempt, previous).await });
             }
             force = false;
             if let Some(snapshot) = &entry.snapshot {
@@ -305,8 +315,8 @@ impl Library {
         }
     }
 
-    async fn refresh(&self, key: Key, attempt: u64) {
-        let mut current = self.fetch(&key.1).await;
+    async fn refresh(&self, key: Key, attempt: u64, previous: Option<Snapshot>) {
+        let mut current = self.fetch(&key.1, previous.as_ref()).await;
         if current
             .as_ref()
             .is_err_and(|error| error.is::<Interrupted>())
@@ -319,7 +329,7 @@ impl Library {
                 .get(&key)
                 .is_some_and(|entry| entry.attempt == attempt);
             if same_attempt && self.owner(&key.1).ok() == Some(key.0) {
-                current = self.fetch(&key.1).await;
+                current = self.fetch(&key.1, previous.as_ref()).await;
             }
         }
         let mut entries = self.entries.lock().await;
@@ -334,7 +344,12 @@ impl Library {
             entry.next_refresh = Instant::now();
         } else {
             match current {
-                Ok(items) => {
+                Ok(mut items) => {
+                    if let Items::Songs(tracks) = &mut items
+                        && key.1 == Content::Songs(Source::Likes)
+                    {
+                        entry.reconcile_likes(Arc::make_mut(tracks));
+                    }
                     if entry
                         .snapshot
                         .as_ref()
@@ -369,8 +384,15 @@ impl Library {
         entry.changed.send_replace(());
     }
 
-    async fn fetch(&self, key: &Content) -> Result<Items> {
+    async fn fetch(&self, key: &Content, previous: Option<&Snapshot>) -> Result<Items> {
         Ok(match key {
+            Content::Songs(Source::Likes) => {
+                let cached = match previous.map(|snapshot| &snapshot.items) {
+                    Some(Items::Songs(tracks)) => tracks.as_slice(),
+                    _ => &[],
+                };
+                Items::Songs(Arc::new(self.netease.liked_tracks(cached).await?))
+            }
             Content::Songs(source) => Items::Songs(Arc::new(self.netease.songs(source).await?)),
             Content::Catalog(kind, offset) => {
                 Items::Catalog(Arc::new(self.netease.catalog(*kind, *offset).await?))
@@ -382,22 +404,33 @@ impl Library {
         })
     }
 
-    pub async fn record_like(&self, media: &Media, liked: bool) {
-        let Ok(id) = self.account() else { return };
-        let key = Key(id, Content::Songs(Source::Likes));
+    pub async fn record_like(&self, account: u64, media: &Media, liked: bool) {
+        let key = Key(account, Content::Songs(Source::Likes));
         let mut entries = self.entries.lock().await;
+        if self.account().ok() != Some(account) {
+            return;
+        }
         let entry = self.entry(&mut entries, &key);
         entry.stale();
+        let now = Instant::now();
+        entry
+            .recent_likes
+            .retain(|change| change.media.id != media.id && change.until > now);
+        let change = LikeChange {
+            media: media.clone(),
+            liked,
+            until: now + LIKE_SYNC_GRACE,
+        };
         if let Some(Snapshot {
             items: Items::Songs(items),
             ..
         }) = &entry.snapshot
         {
             let mut songs = items.as_ref().clone();
-            songs.retain(|track| track.id != media.id);
             if liked {
-                songs.insert(0, media.clone());
+                songs.retain(|track| track.id != media.id);
             }
+            change.apply(&mut songs);
             let snapshot = Snapshot {
                 revision: revision(entry),
                 items: Items::Songs(Arc::new(songs)),
@@ -407,6 +440,7 @@ impl Library {
             }
             entry.snapshot = Some(snapshot);
         }
+        entry.recent_likes.push(change);
     }
 
     pub async fn invalidate(&self) {
@@ -419,12 +453,32 @@ impl Library {
 }
 
 impl Entry {
+    fn reconcile_likes(&mut self, tracks: &mut Vec<Media>) {
+        let now = Instant::now();
+        self.recent_likes.retain(|change| change.until > now);
+        for change in &self.recent_likes {
+            change.apply(tracks);
+        }
+    }
+
     fn stale(&mut self) {
         self.refreshing = false;
         self.next_refresh = Instant::now();
         self.error = None;
         self.attempt = self.attempt.wrapping_add(1);
         self.changed.send_replace(());
+    }
+}
+
+impl LikeChange {
+    fn apply(&self, tracks: &mut Vec<Media>) {
+        if self.liked {
+            if !tracks.iter().any(|track| track.id == self.media.id) {
+                tracks.insert(0, self.media.clone());
+            }
+        } else {
+            tracks.retain(|track| track.id != self.media.id);
+        }
     }
 }
 

@@ -761,9 +761,15 @@ async fn player(
             else {
                 return Err(WebError(StatusCode::CONFLICT, "当前曲目已切换".into()));
             };
-            web.netease.set_like(id, like).await?;
+            let owner = web.netease.set_like(id, like).await?;
+            if web.netease.profile().map(|profile| profile.id) != Some(owner) {
+                return Err(WebError(
+                    StatusCode::CONFLICT,
+                    "账号已切换，请刷新列表".into(),
+                ));
+            }
             web.player.update_like(id, like);
-            web.library.record_like(&media, like).await;
+            web.library.record_like(owner, &media, like).await;
             return Ok(Json(json!({"liked": like})));
         }
     };
@@ -898,6 +904,7 @@ async fn search(
 struct Page {
     id: Option<String>,
     offset: Option<usize>,
+    limit: Option<usize>,
     #[serde(default)]
     refresh: bool,
 }
@@ -962,11 +969,16 @@ async fn library(
     }
     let result = library.tracks(&source, page.refresh).await?;
     let tracks = &result.data;
-    let limit = offset.saturating_add(75);
+    let page_size = if source == Source::Likes {
+        page.limit.unwrap_or(75).max(1)
+    } else {
+        75
+    };
+    let limit = offset.saturating_add(page_size);
     let items: Vec<_> = tracks
         .iter()
         .skip(offset)
-        .take(75)
+        .take(page_size)
         .map(|track| web.track(track))
         .collect();
     Ok(Json(

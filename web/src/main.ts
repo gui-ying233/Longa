@@ -92,6 +92,9 @@ let displayedMute: boolean | undefined
 let noticeOverride = ''
 let pendingSeek = false
 let seekAnimation = 0
+let progressClock: { position: number; received: number; correction: number } | undefined
+const progressPredictionLimit = 1000
+const progressCorrectionTime = 400
 let volumeTimer: number | undefined
 let volumeDraft: number | undefined
 let sendingVolume = false
@@ -167,10 +170,7 @@ function update(state: Playback): void {
     const sameTrack = trackKey(prior.track) === trackKey(track)
     const sameState = sameTrack && prior.status === state.status &&
       (prior.preview?.start_ms ?? 0) === start && (prior.preview?.end_ms ?? prior.duration_ms) === end
-    if (!sameState || state.position_ms !== prior.position_ms || !seekAnimation) {
-      const delta = state.position_ms - prior.position_ms
-      setProgress(state.position_ms, sameState && state.status === 'playing' && delta > 0 && delta <= 800)
-    }
+    syncProgress(state.position_ms, sameState)
   }
   updateSeekTime()
   if (volumeDraft === undefined) volume.value = String(Math.round(state.volume * 100))
@@ -281,27 +281,49 @@ function updateSeekTime(): void {
   if (seek.getAttribute('aria-valuetext') !== value) seek.setAttribute('aria-valuetext', value)
 }
 
-function setProgress(position: number, smooth = false): void {
+function stopProgress(): void {
   cancelAnimationFrame(seekAnimation)
   seekAnimation = 0
-  const from = seek.valueAsNumber
-  if (!smooth || seek.disabled || motion.matches || document.hidden || from >= position) {
+  progressClock = undefined
+}
+
+function projectedProgress(clock: NonNullable<typeof progressClock>, now: number): number {
+  const elapsed = Math.max(0, Math.min(now - clock.received, progressPredictionLimit))
+  const correction = clock.correction * Math.max(0, 1 - elapsed / progressCorrectionTime)
+  return clock.position + elapsed + correction
+}
+
+function drawProgress(now: number): void {
+  seekAnimation = 0
+  const clock = progressClock
+  if (!clock) return
+  seek.valueAsNumber = Math.round(projectedProgress(clock, now))
+  updateSeekTime()
+  if (now - clock.received < progressPredictionLimit && seek.valueAsNumber < Number(seek.max)) {
+    seekAnimation = requestAnimationFrame(drawProgress)
+  }
+}
+
+function syncProgress(position: number, sameState: boolean): void {
+  if (playback.status !== 'playing' || seek.disabled || motion.matches || document.hidden) {
+    stopProgress()
     seek.valueAsNumber = position
     return
   }
-  const start = performance.now()
-  const step = (now: number) => {
-    const fraction = Math.max(0, Math.min(1, (now - start) / 150))
-    seek.valueAsNumber = Math.round(from + (position - from) * fraction)
-    updateSeekTime()
-    seekAnimation = fraction < 1 ? requestAnimationFrame(step) : 0
-  }
-  seekAnimation = requestAnimationFrame(step)
+  const prior = sameState ? progressClock : undefined
+  if (prior?.position === position) return
+  const received = performance.now()
+  const correction = prior && position > prior.position ? projectedProgress(prior, received) - position : 0
+  const smallDrift = Math.abs(correction) < progressCorrectionTime / 2
+  progressClock = { position, received, correction: smallDrift ? correction : 0 }
+  seek.valueAsNumber = Math.round(projectedProgress(progressClock, received))
+  if (!seekAnimation) seekAnimation = requestAnimationFrame(drawProgress)
 }
 
 function settleProgress(): void {
-  if (seekAnimation && !pendingSeek) {
-    setProgress(playback.position_ms)
+  stopProgress()
+  if (!pendingSeek) {
+    seek.valueAsNumber = playback.position_ms
     updateSeekTime()
   }
 }
@@ -309,8 +331,7 @@ function settleProgress(): void {
 motion.addEventListener('change', settleProgress)
 document.addEventListener('visibilitychange', settleProgress)
 seek.addEventListener('input', () => {
-  cancelAnimationFrame(seekAnimation)
-  seekAnimation = 0
+  stopProgress()
   pendingSeek = true
   updateSeekTime()
 })
@@ -678,6 +699,7 @@ function searchPage(signal: AbortSignal): HTMLElement {
   const actionState = message()
   const status = message()
   const actions = el('div', 'load-more')
+  const showMore = moreIndicator(actions)
   const retry = button('重试', 'text-button')
   retry.hidden = true
   actions.append(retry)
@@ -702,6 +724,7 @@ function searchPage(signal: AbortSignal): HTMLElement {
     list.setAttribute('aria-busy', 'true')
     retry.hidden = true
     status.textContent = ''
+    showMore(list.childElementCount > 0, true)
     try {
       const result = await pages.read(next)
       if (signal.aborted) return
@@ -725,6 +748,7 @@ function searchPage(signal: AbortSignal): HTMLElement {
     } finally {
       loading = false
       list.removeAttribute('aria-busy')
+      showMore(next !== null && retry.hidden && list.childElementCount > 0, false)
       watchEnd(next !== null && retry.hidden)
     }
   }
@@ -733,10 +757,23 @@ function searchPage(signal: AbortSignal): HTMLElement {
   return pane
 }
 
+function moreIndicator(container: HTMLElement): (hasMore: boolean, busy: boolean) => void {
+  const indicator = el('span', 'load-more-indicator')
+  indicator.setAttribute('role', 'status')
+  indicator.setAttribute('aria-label', '正在加载更多')
+  indicator.hidden = true
+  indicator.append(glyph('more'))
+  container.append(indicator)
+  return (hasMore, busy) => {
+    indicator.hidden = !hasMore
+    indicator.toggleAttribute('data-busy', busy)
+  }
+}
+
 function prefetchPages<T extends { items: { artwork: string | null }[] }>(
   signal: AbortSignal, request: (offset: number, force: boolean, signal: AbortSignal, priority?: RequestPriority) => Promise<T>,
   withArtwork = true,
-): { prefetch(offset: number | null): void; read(offset: number, force?: boolean): Promise<T> } {
+): { cancel(): void; prefetch(offset: number | null): void; read(offset: number, force?: boolean): Promise<T> } {
   let pending: { offset: number; work: AbortController; page?: T } | undefined
   function cancel(): void {
     pending?.work.abort()
@@ -747,6 +784,7 @@ function prefetchPages<T extends { items: { artwork: string | null }[] }>(
     if (document.hidden) cancel()
   }, { signal })
   return {
+    cancel,
     prefetch(offset) {
       if (pending?.offset === offset || signal.aborted) return
       cancel()
@@ -920,6 +958,7 @@ function paged<T extends { artwork: string | null }>(
 ): void {
   const status = message()
   const actions = el('div', 'load-more')
+  const showMore = moreIndicator(actions)
   const retry = button('重试刷新', 'text-button')
   retry.hidden = true
   actions.append(retry)
@@ -931,6 +970,9 @@ function paged<T extends { artwork: string | null }>(
   let loading = false
   let failedOffset: number | undefined
   let nextOffset: number | null = 0
+  const likes = source === 'likes'
+  const likesPageSize = 75
+  let likesRefreshRequest = 0
   const nextPage = prefetchPages(signal, request, source !== 'album')
   const watchEnd = watchListEnd(list, signal, () => { if (nextOffset !== null) void load(nextOffset) })
   retry.addEventListener('click', () => {
@@ -939,10 +981,11 @@ function paged<T extends { artwork: string | null }>(
   })
   refreshList = () => { void refresh(false) }
 
-  function request(offset: number, force = false, requestSignal = signal, priority?: RequestPriority) {
+  function request(offset: number, force = false, requestSignal = signal, priority?: RequestPriority, limit?: number) {
     const query = new URLSearchParams({ offset: String(offset) })
     if (id) query.set('id', id)
     if (force) query.set('refresh', 'true')
+    if (limit !== undefined) query.set('limit', String(limit))
     return api<ResultPage<T>>('/library/' + source + '?' + query, undefined, requestSignal, priority)
   }
 
@@ -952,14 +995,17 @@ function paged<T extends { artwork: string | null }>(
     const failed = [...pages.values()].some(page => page.refresh_error)
     status.textContent = error || (failed ? '暂时无法刷新曲库' : !available && !loading && !refreshing ? empty : '')
     retry.hidden = !failed && !error
+    showMore(available && nextOffset !== null && retry.hidden, loading)
     if (available && !error) nextPage.prefetch(nextOffset)
     watchEnd(!loading && !error && nextOffset !== null)
   }
 
-  function install(offset: number, result: ResultPage<T>): void {
+  function install(offset: number, result: ResultPage<T>, replace = false): void {
     if (signal.aborted) return
     const prior = pages.get(offset)
-    const append = !prior && [...pages.keys()].every(key => key < offset)
+    if (prior && prior.revision > result.revision) return
+    const append = !replace && !prior && [...pages.keys()].every(key => key < offset)
+    if (replace) pages.clear()
     pages.set(offset, result)
     const offsets = [...pages.keys()].sort((a, b) => a - b)
     const last = pages.get(offsets.at(-1)!)!
@@ -967,7 +1013,7 @@ function paged<T extends { artwork: string | null }>(
     if (append) {
       list.append(...result.items.map(row))
       after?.(offset, pages.get(offsets[0]!)!.items)
-    } else if (prior?.revision !== result.revision) {
+    } else if (replace || prior?.revision !== result.revision) {
       const position = main.scrollTop
       const focused = list.contains(document.activeElement)
         ? (document.activeElement as HTMLElement).dataset.row : undefined
@@ -978,18 +1024,52 @@ function paged<T extends { artwork: string | null }>(
       }
       after?.(offsets.at(-1)!, pages.get(offsets[0]!)!.items)
     }
-    if (result.refreshing && !polling.has(offset)) {
-      polling.add(offset)
-      window.setTimeout(() => { void poll(offset) }, 600)
+    const pollOffset = likes ? 0 : offset
+    if (result.refreshing && !polling.has(pollOffset)) {
+      polling.add(pollOffset)
+      window.setTimeout(() => { void poll(pollOffset) }, 600)
     }
     indicators()
+  }
+
+  function loadedLikes(): number {
+    return Math.max(likesPageSize, ...Array.from(pages, ([offset, page]) => offset + page.items.length))
+  }
+
+  async function refreshLikes(force: boolean, through = likesPageSize): Promise<void> {
+    const sequence = ++likesRefreshRequest
+    let result = await request(0, force, signal, undefined, Math.max(through, loadedLikes()))
+    while (!signal.aborted && sequence === likesRefreshRequest && result.next !== null && result.next < loadedLikes()) {
+      result = await request(0, false, signal, undefined, loadedLikes())
+    }
+    const first = pages.get(0)
+    if (signal.aborted || sequence !== likesRefreshRequest || first && first.revision > result.revision) return
+    if (first?.revision !== result.revision) nextPage.cancel()
+    install(0, result, pages.size > 1 || first?.items.length !== result.items.length)
+  }
+
+  async function receive(offset: number, result: ResultPage<T>): Promise<void> {
+    if (signal.aborted) return
+    const revision = likes ? pages.get(0)?.revision : undefined
+    if (revision === undefined || revision === result.revision) {
+      install(offset, result)
+      return
+    }
+    nextPage.cancel()
+    if (result.revision < revision && pages.has(offset)) return
+    if (offset === 0 && loadedLikes() === likesPageSize) {
+      install(0, result)
+    } else {
+      await refreshLikes(false, offset + likesPageSize)
+    }
   }
 
   async function poll(offset: number): Promise<void> {
     polling.delete(offset)
     if (signal.aborted) return
     try {
-      install(offset, await request(offset))
+      if (likes) await refreshLikes(false)
+      else await receive(offset, await request(offset))
     } catch (cause) {
       if (signal.aborted) return
       error = errorText(cause)
@@ -1003,9 +1083,18 @@ function paged<T extends { artwork: string | null }>(
       await load(firstOffset, force)
       return
     }
+    if (likes) {
+      try {
+        await refreshLikes(force)
+      } catch (cause) {
+        if (!signal.aborted) error = errorText(cause)
+      }
+      if (!signal.aborted) indicators()
+      return
+    }
     await Promise.all([...pages.keys()].map(async offset => {
       try {
-        install(offset, await request(offset, force))
+        await receive(offset, await request(offset, force))
       } catch (cause) {
         if (!signal.aborted) error = errorText(cause)
       }
@@ -1020,20 +1109,22 @@ function paged<T extends { artwork: string | null }>(
     error = ''
     watchEnd(false)
     list.setAttribute('aria-busy', 'true')
+    showMore(list.childElementCount > 0 && offset > 0, true)
     try {
       let batch = await nextPage.read(offset, force)
       while (batch.items.length === 0 && batch.next !== null && !signal.aborted) {
-        if (batch.refreshing) install(offset, batch)
+        if (batch.refreshing) await receive(offset, batch)
         offset = batch.next
         batch = await nextPage.read(offset, force)
       }
-      install(offset, batch)
+      await receive(offset, batch)
     } catch (cause) {
       if (signal.aborted) return
       error = errorText(cause)
       failedOffset = offset
       if (cause instanceof ApiError && cause.status === 403) {
         loading = false
+        showMore(false, false)
         status.replaceChildren(link('/account', '登录网易云音乐', 'action'))
         return
       }
@@ -1072,6 +1163,7 @@ function listen(): void {
       }
       if (signal.aborted) return
       noticeOverride = '与后台的连接已中断，正在重连…'
+      settleProgress()
       markStatus()
       await new Promise(resolve => window.setTimeout(resolve, 1500))
     }

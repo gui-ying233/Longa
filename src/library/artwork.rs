@@ -169,6 +169,13 @@ impl Artwork {
     }
 }
 
+pub(super) fn same_artwork(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (Url::parse(left), Url::parse(right)) else {
+        return false;
+    };
+    image_key(&left) == image_key(&right)
+}
+
 fn image_key(url: &Url) -> String {
     let mirror = url
         .host_str()

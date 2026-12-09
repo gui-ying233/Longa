@@ -379,6 +379,14 @@ button.lyric-line:hover, button.lyric-line:focus-visible { color: var(--heading)
   margin-block: 0 1rem;
 }
 .load-more { margin-block-start: 1rem; }
+.load-more-indicator {
+  display: grid;
+  place-items: center;
+  min-block-size: 1.5rem;
+  color: var(--dim);
+  visibility: hidden;
+}
+.load-more-indicator[data-busy] { visibility: visible; }
 
 .transport-inner { padding-block: .35rem .65rem; }
 .seek-row {

@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -367,19 +368,34 @@ impl Netease {
                 Some(&user.cookie),
             )
             .await?;
-        Ok(rows(&body["ids"]).iter().filter_map(number).collect())
+        Ok(body["ids"]
+            .as_array()
+            .context("网易云未返回喜欢曲目的编号")?
+            .iter()
+            .filter_map(number)
+            .collect())
     }
 
-    pub async fn set_like(&self, id: u64, like: bool) -> Result<()> {
+    pub async fn set_like(&self, id: u64, like: bool) -> Result<u64> {
         let user = self.account()?;
-        self.call(
-            Protocol::Web,
-            "/api/radio/like",
-            json!({"trackId": id, "like": like, "alg": "itembased", "time": "3"}),
-            Some(&user.cookie),
-        )
-        .await?;
-        Ok(())
+        let (response, _) = self
+            .request(
+                Protocol::APP,
+                "/api/song/like",
+                json!({"trackId": id, "userid": user.profile.id, "like": like}),
+                Some(&user.cookie),
+            )
+            .await?;
+        check_response_code(response_code(&response).context("网易云未确认喜欢操作")?)?;
+        for delay in [0, 400, 1000] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if self.liked_ids_for(&user).await?.contains(&id) == like {
+                return Ok(user.profile.id);
+            }
+        }
+        bail!("网易云的喜欢列表尚未确认这次操作")
     }
 
     async fn user_playlists(&self, user: &Session, offset: usize) -> Result<Value> {
@@ -407,8 +423,7 @@ impl Netease {
 
     pub async fn newest_like(&self) -> Result<Option<Media>> {
         let user = self.account()?;
-        let pid = self.likes_playlist(&user).await?;
-        let ids = self.playlist_refs(pid, Some(&user.cookie), true).await?;
+        let ids = self.ordered_liked_ids(&user).await?;
         let Some(id) = ids.first().copied() else {
             return Ok(None);
         };
@@ -417,6 +432,48 @@ impl Netease {
             .await?
             .into_iter()
             .next())
+    }
+
+    async fn ordered_liked_ids(&self, user: &Session) -> Result<Vec<u64>> {
+        let playlist = async {
+            let pid = self.likes_playlist(user).await?;
+            self.playlist_refs(pid, Some(&user.cookie), true).await
+        };
+        let (mut playlist, likes) = tokio::try_join!(playlist, self.liked_ids_for(user))?;
+        let mut seen = HashSet::with_capacity(playlist.len().max(likes.len()));
+        playlist.retain(|id| seen.insert(*id));
+        let mut ordered: Vec<_> = likes.into_iter().filter(|id| seen.insert(*id)).collect();
+        ordered.extend(playlist);
+        Ok(ordered)
+    }
+
+    pub(super) async fn liked_tracks(&self, previous: &[Media]) -> Result<Vec<Media>> {
+        let user = self.account()?;
+        let ids = self.ordered_liked_ids(&user).await?;
+        let mut details: HashMap<_, _> = self
+            .details(ids.clone(), Some(&user.cookie))
+            .await?
+            .into_iter()
+            .map(|track| (track.id, track))
+            .collect();
+        let cached: HashMap<_, _> = previous.iter().map(|track| (track.id, track)).collect();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| {
+                let cached = cached.get(&id).copied();
+                let Some(mut track) = details.remove(&id) else {
+                    return cached.cloned();
+                };
+                if let Some(old) = cached
+                    && let (Some(current), Some(previous)) = (&track.cover, &old.cover)
+                    && current != previous
+                    && super::artwork::same_artwork(current, previous)
+                {
+                    track.cover.clone_from(&old.cover);
+                }
+                Some(track)
+            })
+            .collect())
     }
 
     pub async fn songs(&self, source: &Source) -> Result<Vec<Media>> {
@@ -431,14 +488,7 @@ impl Netease {
             return Err(SignInRequired.into());
         }
         let tracks = match source {
-            Source::Likes => {
-                let pid = self
-                    .likes_playlist(user.as_ref().ok_or(SignInRequired)?)
-                    .await?;
-                return self
-                    .details(self.playlist_refs(pid, cookie, true).await?, cookie)
-                    .await;
-            }
+            Source::Likes => return self.liked_tracks(&[]).await,
             Source::Playlist(pid) => {
                 return self
                     .details(self.playlist_refs(*pid, cookie, false).await?, cookie)
@@ -601,6 +651,7 @@ impl Netease {
             )
             .await?;
         let playlist = &body["playlist"];
+        ensure!(playlist.is_object(), "网易云未返回歌单详情");
         let mut items: Vec<_> = rows(&playlist["trackIds"])
             .iter()
             .filter_map(|value| {
@@ -617,7 +668,15 @@ impl Netease {
                 .collect();
         }
         if newest {
-            items.sort_by_key(|&(_, timestamp)| std::cmp::Reverse(timestamp));
+            let mut dated: Vec<_> = items
+                .iter()
+                .copied()
+                .filter(|&(_, time)| time != 0)
+                .collect();
+            dated.sort_by_key(|&(_, timestamp)| std::cmp::Reverse(timestamp));
+            for (slot, track) in items.iter_mut().filter(|(_, time)| *time != 0).zip(dated) {
+                *slot = track;
+            }
         }
         Ok(items.into_iter().map(|(id, _)| id).collect())
     }
@@ -802,17 +861,8 @@ impl Netease {
         cookie: Option<&str>,
     ) -> Result<Value> {
         let (body, _) = self.request(protocol, path, data, cookie).await?;
-        if let Some(code) = number(&body["code"]) {
-            match code {
-                200 => {}
-                301 | 401 => return Err(SignInRequired.into()),
-                408 | 429 | 500..=599 => {
-                    return Err(Interrupted::with_message(format!(
-                        "网易云暂时无法响应（{code}）"
-                    )));
-                }
-                _ => bail!("网易云请求失败（{code}）"),
-            }
+        if let Some(code) = response_code(&body) {
+            check_response_code(code)?;
         }
         Ok(body)
     }
@@ -896,6 +946,24 @@ impl Netease {
         let bytes = response.bytes(20 * 1024 * 1024).await?;
         let body = serde_json::from_slice(&bytes).context("网易云返回了无法读取的响应")?;
         Ok((body, cookies))
+    }
+}
+
+fn response_code(body: &Value) -> Option<i64> {
+    let code = &body["code"];
+    code.as_i64().or_else(|| code.as_str()?.parse().ok())
+}
+
+fn check_response_code(code: i64) -> Result<()> {
+    match code {
+        200 => Ok(()),
+        301 | 401 => Err(SignInRequired.into()),
+        -460 | 460 => bail!("网易云风控拦截了这次请求（{code}）"),
+        -462 => bail!("网易云要求完成安全验证（{code}）"),
+        408 | 429 | 500..=599 => Err(Interrupted::with_message(format!(
+            "网易云暂时无法响应（{code}）"
+        ))),
+        _ => bail!("网易云请求失败（{code}）"),
     }
 }
 
