@@ -498,15 +498,17 @@ impl Netease {
                 let body = self
                     .call(
                         Protocol::Web,
-                        "/api/v3/discovery/recommend/songs",
-                        json!({}),
+                        "/api/discovery/recommend/songs",
+                        json!({"afresh": false}),
                         cookie,
                     )
                     .await?;
-                rows(&body["data"]["dailySongs"])
+                body["recommend"]
+                    .as_array()
+                    .context("网易云未返回每日推荐列表")?
                     .iter()
-                    .filter_map(song)
-                    .collect()
+                    .map(|track| song(track).context("网易云返回了不完整的每日推荐曲目"))
+                    .collect::<Result<_>>()?
             }
             Source::Fm => {
                 let body = self

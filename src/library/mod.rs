@@ -484,6 +484,9 @@ impl LikeChange {
 
 impl Key {
     fn filename(&self) -> String {
+        if self.1 == Content::Songs(Source::Daily) {
+            return format!("{}-daily.json", self.0);
+        }
         let hash = Sha256::digest(format!("{:?}", self.1));
         format!("{}-{}.json", self.0, hex::encode(hash))
     }
