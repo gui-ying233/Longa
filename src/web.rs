@@ -1396,18 +1396,14 @@ async fn check_update(State(web): State<Web>) -> WebResult<Json<Value>> {
             json!({"status": "current", "version": version.to_string()}),
         ));
     }
-    let suffix = if cfg!(windows) {
-        "windows-x64-setup.exe"
-    } else {
-        "mac-universal.dmg"
-    };
-    let name = format!("Longa-{version}-{suffix}");
-    let asset = release["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|asset| asset["name"].as_str() == Some(&name))
-        .and_then(|asset| {
+    let asset = desktop::update::installer_suffixes()
+        .iter()
+        .find_map(|suffix| {
+            let name = format!("Longa-{version}-{suffix}");
+            let asset = release["assets"]
+                .as_array()?
+                .iter()
+                .find(|asset| asset["name"].as_str() == Some(&name))?;
             Some(UpdateAsset {
                 name,
                 version: version.to_string(),

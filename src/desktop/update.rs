@@ -14,6 +14,36 @@ const HELPER: &str = "--longa-install-update";
 const AFTER_UPDATE: &str = "--longa-after-update";
 const STAGE: &str = ".longa-update-";
 
+#[cfg(windows)]
+pub fn installer_suffixes() -> &'static [&'static str] {
+    &["windows-x64-setup.exe"]
+}
+
+#[cfg(target_os = "macos")]
+pub fn installer_suffixes() -> &'static [&'static str] {
+    if cfg!(target_arch = "aarch64") || running_under_rosetta() {
+        &["mac-arm64.dmg", "mac-universal.dmg"]
+    } else {
+        &["mac-x64.dmg", "mac-universal.dmg"]
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn running_under_rosetta() -> bool {
+    let mut translated: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&translated);
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            std::ptr::from_mut(&mut translated).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status == 0 && translated == 1
+}
+
 #[derive(Serialize, Deserialize)]
 struct Plan {
     parent: u32,

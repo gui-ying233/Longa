@@ -128,6 +128,21 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
           }
+      - name: Support upgrades from Universal-only releases
+        if: matrix.platform == 'macos' && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if legacy="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '
+            [.assets[].name] |
+            any(endswith("-mac-universal.dmg")) and
+            (any(endswith("-mac-arm64.dmg") or endswith("-mac-x64.dmg")) | not)
+          ' 2> "$RUNNER_TEMP/longa-latest-error")"; then
+            echo "LONGA_LEGACY_MAC_UPDATE=$legacy" >> "$GITHUB_ENV"
+          elif [[ $(<"$RUNNER_TEMP/longa-latest-error") != *'HTTP 404'* ]]; then
+            cat "$RUNNER_TEMP/longa-latest-error" >&2
+            exit 1
+          fi
       - name: Package and verify
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -170,13 +185,21 @@ jobs:
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           tag="v$version"
           cd release-assets
-          mac="Longa-$version-mac-universal.dmg"
-          windows="Longa-$version-windows-x64-setup.exe"
-          sha256sum -- "$mac" "$windows" > SHA256SUMS.txt
+          installers=(
+            "Longa-$version-mac-arm64.dmg"
+            "Longa-$version-mac-x64.dmg"
+            "Longa-$version-windows-x64-setup.exe"
+          )
+          legacy="Longa-$version-mac-universal.dmg"
+          if [[ -f "$legacy" ]]; then installers+=("$legacy"); fi
+          sha256sum -- "${installers[@]}" > SHA256SUMS.txt
           cat > "$RUNNER_TEMP/longa-release-notes.txt" <<EOF
-          macOS: $(cat macos-signing.txt)
+          macOS Apple Silicon (arm64) / Intel (x64): $(cat macos-signing.txt)
           Windows: $(cat windows-signing.txt)
           EOF
+          if [[ -f "$legacy" ]]; then
+            echo 'macOS Universal is included for automatic updates from older versions.' >> "$RUNNER_TEMP/longa-release-notes.txt"
+          fi
           flags=(--target "$GITHUB_SHA" --title "Longa $version" --generate-notes --notes-file "$RUNNER_TEMP/longa-release-notes.txt")
           if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
           if [[ "${version%%+*}" == *-* ]]; then flags+=(--prerelease); fi
@@ -191,4 +214,4 @@ jobs:
             cat "$RUNNER_TEMP/longa-tag-error" >&2
             exit 1
           fi
-          gh release create "$tag" "$mac" "$windows" SHA256SUMS.txt "${flags[@]}"
+          gh release create "$tag" "${installers[@]}" SHA256SUMS.txt "${flags[@]}"

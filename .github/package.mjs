@@ -14,21 +14,19 @@ const target = metadata.target_directory
 const assets = resolve('assets')
 const destination = join(target, 'release-assets')
 const staging = mkdtempSync(join(tmpdir(), 'longa-package-'))
-const input = join(staging, 'input')
-const output = join(staging, 'output')
 const macos = platform === 'macos'
 const format = macos ? 'dmg' : 'nsis'
-const triple = macos ? 'universal-apple-darwin' : 'x86_64-pc-windows-msvc'
 const file = macos ? name : name + '.exe'
+const macTargets = [
+  { triple: 'aarch64-apple-darwin', suffix: 'mac-arm64.dmg', archs: ['arm64'] },
+  { triple: 'x86_64-apple-darwin', suffix: 'mac-x64.dmg', archs: ['x86_64'] },
+]
 const config = {
   productName: name,
   identifier: 'io.github.gui-ying233.Longa',
   description: '网易云音乐播放器',
   publisher: 'gui-ying233',
   version,
-  targetTriple: triple,
-  binariesDir: input,
-  outDir: output,
   binaries: [{ path: file, main: true }],
   resources: [join(assets, 'netease-api-license.txt')],
   icons: [join(assets, macos ? 'Longa.icns' : 'Longa.ico')],
@@ -44,8 +42,6 @@ function prepareMac() {
   run('xcrun', ['actool', join(assets, 'Longa.icon'), '--compile', catalog,
     '--platform', 'macosx', '--target-device', 'mac', '--minimum-deployment-target', '26.0',
     '--app-icon', name, '--output-partial-info-plist', join(catalog, 'IconInfo.plist')])
-  run('lipo', ['-create', ...['aarch64-apple-darwin', 'x86_64-apple-darwin'].map(arch => join(target, arch, 'release', 'longa')),
-    '-output', join(input, file)])
   config.resources.push({ src: join(catalog, 'Assets.car'), target: 'Assets.car' })
   config.macos = {
     minimumSystemVersion: '13.0',
@@ -56,7 +52,6 @@ function prepareMac() {
 }
 
 function prepareWindows() {
-  copyFileSync(join(target, triple, 'release', 'longa.exe'), join(input, file))
   const signCommand = process.env.LONGA_WINDOWS_SIGN_COMMAND?.trim()
   const certificateThumbprint = process.env.LONGA_WINDOWS_CERTIFICATE_THUMBPRINT?.trim()
   if (signCommand && certificateThumbprint) throw new Error('Choose one Windows signing method')
@@ -79,16 +74,17 @@ function prepareWindows() {
   }
 }
 
-function verifyMac(installer) {
-  const mount = join(staging, 'mount')
-  mkdirSync(mount)
+function verifyMac(installer, expected) {
+  const mount = mkdtempSync(join(staging, 'mount-'))
   run('hdiutil', ['verify', '-quiet', installer])
   run('hdiutil', ['attach', '-quiet', '-nobrowse', '-readonly', '-mountpoint', mount, installer])
   try {
     const app = join(mount, name + '.app')
     run('codesign', ['--verify', '--strict', '--deep', app])
     const archs = execFileSync('lipo', ['-archs', join(app, 'Contents', 'MacOS', name)], { encoding: 'utf8' }).trim().split(/\s+/)
-    if (!archs.includes('x86_64') || !archs.includes('arm64')) throw new Error('The macOS app is not universal')
+    if (archs.length !== expected.length || !expected.every(arch => archs.includes(arch))) {
+      throw new Error(`Expected ${expected.join(', ')} in ${installer}, found ${archs.join(', ')}`)
+    }
     if (process.env.APPLE_API_KEY_PATH) run('xcrun', ['stapler', 'validate', app])
   } finally {
     run('hdiutil', ['detach', '-quiet', mount])
@@ -97,7 +93,7 @@ function verifyMac(installer) {
   return process.env.APPLE_API_KEY_PATH ? 'Developer ID, notarized' : 'Developer ID'
 }
 
-function verifyWindows(installer) {
+function verifyWindows(installer, input) {
   if (!config.windows) return 'Unsigned'
   if (process.platform === 'win32') {
     run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
@@ -111,23 +107,48 @@ function verifyWindows(installer) {
   return 'Authenticode'
 }
 
-try {
-  mkdirSync(input)
+function packageInstaller(cli, { triple, suffix, archs }) {
+  const input = join(staging, triple, 'input')
+  const output = join(staging, triple, 'output')
+  mkdirSync(input, { recursive: true })
   mkdirSync(output)
-  if (macos) prepareMac()
-  else prepareWindows()
-  const require = createRequire(import.meta.url)
-  const pkg = require.resolve('@crabnebula/packager/package.json')
-  const cli = join(dirname(pkg), JSON.parse(readFileSync(pkg, 'utf8')).bin.packager)
-  run(process.execPath, [cli, '--config', JSON.stringify(config), '--formats', format])
+  if (triple === 'universal-apple-darwin') {
+    const binaries = macTargets.map(({ triple }) => join(target, triple, 'release', 'longa'))
+    run('lipo', ['-create', ...binaries, '-output', join(input, file)])
+  } else {
+    copyFileSync(join(target, triple, 'release', macos ? 'longa' : 'longa.exe'), join(input, file))
+  }
+  const options = { ...config, targetTriple: triple, binariesDir: input, outDir: output }
+  run(process.execPath, [cli, '--config', JSON.stringify(options), '--formats', format])
   const produced = readdirSync(output).filter(entry => entry.endsWith(macos ? '.dmg' : '-setup.exe'))
   if (produced.length !== 1) throw new Error(`Expected a single ${format} installer`)
   const installer = join(output, produced[0])
-  const signing = macos ? verifyMac(installer) : verifyWindows(installer)
-  mkdirSync(destination, { recursive: true })
-  const suffix = macos ? 'mac-universal.dmg' : 'windows-x64-setup.exe'
+  const signing = macos ? verifyMac(installer, archs) : verifyWindows(installer, input)
   copyFileSync(installer, join(destination, `${name}-${version}-${suffix}`))
-  writeFileSync(join(destination, `${platform}-signing.txt`), signing + '\n')
+  return signing
+}
+
+try {
+  const require = createRequire(import.meta.url)
+  const pkg = require.resolve('@crabnebula/packager/package.json')
+  const cli = join(dirname(pkg), JSON.parse(readFileSync(pkg, 'utf8')).bin.packager)
+  mkdirSync(destination, { recursive: true })
+  if (macos) prepareMac()
+  else prepareWindows()
+  const installers = macos ? [...macTargets] : [
+    { triple: 'x86_64-pc-windows-msvc', suffix: 'windows-x64-setup.exe' },
+  ]
+  if (macos) {
+    const suffix = 'mac-universal.dmg'
+    if (process.env.LONGA_LEGACY_MAC_UPDATE === 'true') {
+      installers.push({ triple: 'universal-apple-darwin', suffix, archs: ['arm64', 'x86_64'] })
+    } else {
+      rmSync(join(destination, `${name}-${version}-${suffix}`), { force: true })
+    }
+  }
+  const signatures = new Set(installers.map(installer => packageInstaller(cli, installer)))
+  if (signatures.size !== 1) throw new Error('Inconsistent installer signing status')
+  writeFileSync(join(destination, `${platform}-signing.txt`), [...signatures][0] + '\n')
 } finally {
   rmSync(staging, { recursive: true, force: true })
 }
