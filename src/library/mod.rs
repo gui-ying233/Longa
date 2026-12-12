@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -25,6 +25,7 @@ const LYRIC_FRESH: Duration = Duration::from_secs(7 * 86_400);
 const BACKOFF: Duration = Duration::from_secs(15);
 const LIKE_SYNC_GRACE: Duration = Duration::from_secs(30);
 const MAX_MEMORY_ENTRIES: usize = 64;
+const DAILY_TRACKS: usize = 30;
 
 #[derive(Clone)]
 pub struct Library {
@@ -57,6 +58,15 @@ enum Items {
 struct Snapshot {
     revision: u64,
     items: Items,
+}
+
+impl Snapshot {
+    fn daily_tracks_today(&self) -> Option<&Arc<Vec<Media>>> {
+        let Items::Songs(tracks) = &self.items else {
+            return None;
+        };
+        (recommendation_day(self.revision) == recommendation_day(timestamp())).then_some(tracks)
+    }
 }
 
 pub struct LibraryView<T> {
@@ -292,7 +302,16 @@ impl Library {
             ensure!(self.owner(&key.1)? == key.0, "账号已切换，请重新打开曲库");
             let mut entries = self.entries.lock().await;
             let entry = self.entry(&mut entries, &key);
-            if !entry.refreshing && (force || Instant::now() >= entry.next_refresh) {
+            let daily = key.1 == Content::Songs(Source::Daily);
+            let today = entry
+                .snapshot
+                .as_ref()
+                .filter(|_| daily)
+                .and_then(Snapshot::daily_tracks_today);
+            let complete = today.is_some_and(|tracks| tracks.len() >= DAILY_TRACKS);
+            let new_day = daily && entry.snapshot.is_some() && today.is_none();
+            let due = Instant::now() >= entry.next_refresh || (new_day && entry.error.is_none());
+            if !entry.refreshing && (force || (!complete && due)) {
                 entry.refreshing = true;
                 entry.error = None;
                 entry.attempt = entry.attempt.wrapping_add(1);
@@ -303,7 +322,9 @@ impl Library {
                 tokio::spawn(async move { library.refresh(key, attempt, previous).await });
             }
             force = false;
-            if let Some(snapshot) = &entry.snapshot {
+            if let Some(snapshot) = &entry.snapshot
+                && (!new_day || !entry.refreshing)
+            {
                 return Ok((snapshot.clone(), entry.refreshing, entry.error.clone()));
             }
             if let Some(error) = &entry.error {
@@ -345,22 +366,15 @@ impl Library {
         } else {
             match current {
                 Ok(mut items) => {
-                    let refreshed_day = match (&key.1, &mut items) {
-                        (Content::Songs(Source::Likes), Items::Songs(tracks)) => {
-                            entry.reconcile_likes(Arc::make_mut(tracks));
-                            None
-                        }
-                        (Content::Songs(Source::Daily), Items::Songs(tracks)) => {
-                            let today = recommendation_day(timestamp());
-                            entry.reconcile_daily(Arc::make_mut(tracks), today);
-                            Some(today)
-                        }
-                        _ => None,
-                    };
+                    if let Items::Songs(tracks) = &mut items
+                        && key.1 == Content::Songs(Source::Likes)
+                    {
+                        entry.reconcile_likes(Arc::make_mut(tracks));
+                    }
                     if entry.snapshot.as_ref().is_none_or(|snapshot| {
                         snapshot.items != items
-                            || refreshed_day
-                                .is_some_and(|day| recommendation_day(snapshot.revision) != day)
+                            || (key.1 == Content::Songs(Source::Daily)
+                                && snapshot.daily_tracks_today().is_none())
                     }) {
                         let snapshot = Snapshot {
                             revision: revision(entry),
@@ -399,6 +413,13 @@ impl Library {
                     _ => &[],
                 };
                 Items::Songs(Arc::new(self.netease.liked_tracks(cached).await?))
+            }
+            Content::Songs(Source::Daily) => {
+                let tracks = self.netease.songs(&Source::Daily).await?;
+                Items::Songs(match previous.and_then(Snapshot::daily_tracks_today) {
+                    Some(cached) if cached.len() >= tracks.len() => cached.clone(),
+                    _ => Arc::new(tracks),
+                })
             }
             Content::Songs(source) => Items::Songs(Arc::new(self.netease.songs(source).await?)),
             Content::Catalog(kind, offset) => {
@@ -460,22 +481,6 @@ impl Library {
 }
 
 impl Entry {
-    fn reconcile_daily(&self, tracks: &mut Vec<Media>, today: u64) {
-        let Some(Snapshot {
-            revision,
-            items: Items::Songs(previous),
-        }) = &self.snapshot
-        else {
-            return;
-        };
-        if recommendation_day(*revision) == today {
-            let mut seen: HashSet<_> = previous.iter().map(|track| track.id).collect();
-            let mut combined = previous.as_ref().clone();
-            combined.extend(tracks.drain(..).filter(|track| seen.insert(track.id)));
-            *tracks = combined;
-        }
-    }
-
     fn reconcile_likes(&mut self, tracks: &mut Vec<Media>) {
         let now = Instant::now();
         self.recent_likes.retain(|change| change.until > now);
@@ -508,7 +513,7 @@ impl LikeChange {
 impl Key {
     fn filename(&self) -> String {
         if self.1 == Content::Songs(Source::Daily) {
-            return format!("{}-daily-v3.json", self.0);
+            return format!("{}-daily-mobile.json", self.0);
         }
         let hash = Sha256::digest(format!("{:?}", self.1));
         format!("{}-{}.json", self.0, hex::encode(hash))

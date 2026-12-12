@@ -15,10 +15,8 @@ const footer = document.querySelector<HTMLElement>('.transport')!
 const motion = matchMedia('(prefers-reduced-motion: reduce)')
 const top = el('div', 'frame top-inner')
 const switchView = link('/library', '', 'switch-view')
-const mark = el('span', 'wordmark', '𝆷')
-mark.setAttribute('aria-hidden', 'true')
 const label = el('span', 'switch-label', '曲库')
-switchView.append(mark, label, glyph('chevron'))
+switchView.append(wordmark(), label, glyph('chevron'))
 const more = link('/settings', '', 'control')
 more.setAttribute('aria-label', '设置')
 more.append(glyph('more'))
@@ -102,6 +100,12 @@ let currentPlaybackView: ((state: Playback) => void) | undefined
 let currentListView: ((state: Playback) => void) | undefined
 let refreshList: (() => void) | undefined
 
+function wordmark(): HTMLElement {
+  const symbol = el('span', 'wordmark', '𝆷')
+  symbol.setAttribute('aria-hidden', 'true')
+  return symbol
+}
+
 function range(name: string, max: number, step: number): HTMLInputElement {
   const slider = el('input')
   slider.type = 'range'
@@ -165,6 +169,7 @@ function update(state: Playback): void {
   seek.min = String(start)
   seek.max = String(Math.max(start + 1, end))
   seek.setAttribute('aria-label', state.preview ? '试听进度' : '播放进度')
+  seekRow.classList.toggle('hours', end - start >= 3_600_000)
   duration.textContent = time(end - start)
   if (!pendingSeek) {
     const sameTrack = trackKey(prior.track) === trackKey(track)
@@ -207,7 +212,7 @@ function trackKey(track: Track | null): string {
 }
 
 function creditKey(track: Track | null): string {
-  return track ? JSON.stringify([track.id, track.kind, track.artists, track.artist, track.album_id, track.album]) : ''
+  return track ? JSON.stringify([track.id, track.kind, track.title, track.artists, track.artist, track.album_id, track.album, track.artwork]) : ''
 }
 
 function detailLink(href: string, title: string): HTMLAnchorElement {
@@ -275,7 +280,10 @@ heart.addEventListener('click', () => {
   })
 })
 function updateSeekTime(): void {
-  const current = time(Number(seek.value) - Number(seek.min))
+  const position = seek.valueAsNumber - Number(seek.min)
+  const length = Number(seek.max) - Number(seek.min)
+  seek.style.setProperty('--played', (100 * position / length).toFixed(3) + '%')
+  const current = time(position)
   if (elapsed.textContent !== current) elapsed.textContent = current
   const value = current + ' / ' + duration.textContent
   if (seek.getAttribute('aria-valuetext') !== value) seek.setAttribute('aria-valuetext', value)
@@ -547,8 +555,9 @@ function libraryIndex(): HTMLElement {
 function playingPage(track: Track | null, signal: AbortSignal): HTMLElement {
   if (!track) {
     const pane = page('正在播放')
+    pane.classList.add('empty-player')
     const action = playback.profile ? link('/library', '打开曲库', 'action') : link('/account', '登录网易云音乐', 'action')
-    pane.append(action)
+    pane.append(wordmark(), action)
     return pane
   }
   const pane = el('div', 'page wide playing')
@@ -561,7 +570,7 @@ function playingPage(track: Track | null, signal: AbortSignal): HTMLElement {
     meta.append(...trackCredits(track, true))
     head.append(meta)
   }
-  const art = el('figure', 'cover')
+  const art = main.querySelector<HTMLElement>('.playing .cover') ?? el('figure', 'cover')
   pane.append(head, art)
   cover(art, track.artwork)
   if (track.kind === 'song') {
@@ -762,7 +771,7 @@ function moreIndicator(container: HTMLElement): (hasMore: boolean, busy: boolean
   indicator.setAttribute('role', 'status')
   indicator.setAttribute('aria-label', '正在加载更多')
   indicator.hidden = true
-  indicator.append(glyph('more'))
+  indicator.append(el('span'), el('span'), el('span'))
   container.append(indicator)
   return (hasMore, busy) => {
     indicator.hidden = !hasMore

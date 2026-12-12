@@ -12,16 +12,16 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 const paths = {
   chevron: 'm6 9 6 6 6-6',
   forward: 'm9 6 6 6-6 6',
-  next: 'M17 5v14M7 5l9 7-9 7z',
-  previous: 'M7 5v14m10-14-9 7 9 7z',
-  play: 'M7 5l12 7-12 7z',
-  pause: 'M9 5v14m6-14v14',
+  next: 'M5 5l10 7-10 7zM17 5h2v14h-2z',
+  previous: 'M19 5 9 12l10 7zM5 5h2v14H5z',
+  play: 'M6.5 4 20 12 6.5 20z',
+  pause: 'M6.5 4.5H10v15H6.5zM14 4.5h3.5v15H14z',
   heart: 'M20.5 8.5c0 4-8.5 9.5-8.5 9.5s-8.5-5.5-8.5-9.5a4.25 4.25 0 0 1 8.5-.6 4.25 4.25 0 0 1 8.5.6Z',
   heartbeat: 'M20.5 8.5c0 4-8.5 9.5-8.5 9.5s-8.5-5.5-8.5-9.5a4.25 4.25 0 0 1 8.5-.6 4.25 4.25 0 0 1 8.5.6ZM7.5 11h2l1.2-2.3 2.2 4.8 1.3-2.5h2.3',
   volume: 'M11 5 6 9H3v6h3l5 4zm4 4a4 4 0 0 1 0 6m2.5-8a7 7 0 0 1 0 10',
   mute: 'M11 5 6 9H3v6h3l5 4zm4 5 5 5m0-5-5 5',
   more: 'M5 12h.01m6.99 0h.01m6.99 0h.01',
-  order: 'M4 6h15M4 12h15M4 18h10',
+  order: 'M3.5 12h17m-6-6 6 6-6 6',
   shuffle: 'm17 4 3 3-3 3m0 4 3 3-3 3M4 7h2c5 0 6 10 12 10h2M4 17h2c5 0 6-10 12-10h2',
   repeat_all: 'm16 3 4 4-4 4M4 11V9a2 2 0 0 1 2-2h14m-12 6-4 4 4 4m12-8v2a2 2 0 0 1-2 2H4',
   repeat_one: 'm16 3 4 4-4 4M4 11V9a2 2 0 0 1 2-2h14m-12 6-4 4 4 4m12-8v2a2 2 0 0 1-2 2H4m7-5 1-1v4',
@@ -40,7 +40,10 @@ export function glyph(kind: Glyph): SVGSVGElement {
   svg.setAttribute('stroke-width', kind === 'more' ? '2.9' : '1.65')
   const path = document.createElementNS(namespace, 'path')
   path.setAttribute('d', paths[kind])
-  if (kind === 'play') path.setAttribute('fill', 'currentColor')
+  if (kind === 'play' || kind === 'pause' || kind === 'previous' || kind === 'next') {
+    path.setAttribute('fill', 'currentColor')
+    path.setAttribute('stroke', 'none')
+  }
   svg.append(path)
   return svg
 }
@@ -95,7 +98,7 @@ interface ArtworkEntry {
 const artwork = new Map<string, ArtworkEntry>()
 const maxArtworkBytes = 32 * 1024 * 1024
 const maxArtworkEntries = 96
-const attached = new WeakMap<HTMLElement, string | null>()
+const attached = new WeakMap<HTMLElement, { id: string | null }>()
 
 function loadArtwork(id: string, priority: RequestPriority): ArtworkEntry {
   const cached = artwork.get(id)
@@ -156,31 +159,39 @@ function releaseArtwork(entry: ArtworkEntry): void {
 }
 
 export function cover(frame: HTMLElement, id: string | null, priority: RequestPriority = 'high'): void {
-  if (attached.has(frame) && attached.get(frame) === id) return
-  attached.set(frame, id)
-  frame.replaceChildren()
-  if (!id) return
+  if (attached.get(frame)?.id === id) return
+  const request = { id }
+  attached.set(frame, request)
+  if (!id) {
+    frame.replaceChildren()
+    return
+  }
   const entry = loadArtwork(id, priority)
   entry.loading++
-  const release = () => {
-    entry.loading--
-    releaseArtwork(entry)
-  }
-  void entry.pending.then(({ url }) => {
-    if (!frame.isConnected || attached.get(frame) !== id) {
-      release()
-      return
-    }
+  void entry.pending.then(async ({ url }) => {
+    if (!frame.isConnected || attached.get(frame) !== request) return
     const image = el('img')
     image.alt = ''
-    image.decoding = 'async'
-    image.addEventListener('load', release, { once: true })
-    image.addEventListener('error', release, { once: true })
     image.src = url
-    frame.replaceChildren(image)
-  }, () => {
-    release()
-    if (attached.get(frame) === id) attached.delete(frame)
+    await image.decode()
+    if (!frame.isConnected || attached.get(frame) !== request) return
+    const previous = frame.lastElementChild
+    if (!previous) {
+      frame.append(image)
+      return
+    }
+    frame.replaceChildren(previous, image)
+    const fade = image.getAnimations()[0]
+    if (fade) await fade.finished.catch(() => undefined)
+    previous.remove()
+  }).catch(() => {
+    if (attached.get(frame) === request) {
+      frame.replaceChildren()
+      attached.delete(frame)
+    }
+  }).finally(() => {
+    entry.loading--
+    releaseArtwork(entry)
   })
 }
 

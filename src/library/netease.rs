@@ -83,6 +83,7 @@ struct Inner {
 
 enum Protocol {
     Web,
+    WebIos,
     Eapi(&'static str),
 }
 
@@ -494,22 +495,7 @@ impl Netease {
                     .details(self.playlist_refs(*pid, cookie, false).await?, cookie)
                     .await;
             }
-            Source::Daily => {
-                let body = self
-                    .call(
-                        Protocol::Web,
-                        "/api/v3/discovery/recommend/songs",
-                        json!({"afresh": false}),
-                        cookie,
-                    )
-                    .await?;
-                body["data"]["dailySongs"]
-                    .as_array()
-                    .context("网易云未返回每日推荐列表")?
-                    .iter()
-                    .map(|track| song(track).context("网易云返回了不完整的每日推荐曲目"))
-                    .collect::<Result<_>>()?
-            }
+            Source::Daily => self.daily_songs(cookie).await?,
             Source::Fm => {
                 let body = self
                     .call(Protocol::Web, "/api/v1/radio/get", json!({}), cookie)
@@ -552,6 +538,42 @@ impl Netease {
             }
         };
         Ok(tracks)
+    }
+
+    async fn daily_songs(&self, cookie: Option<&str>) -> Result<Vec<Media>> {
+        let mut tracks = self.daily_batch(cookie).await?;
+        for delay in [200, 500] {
+            if tracks.len() >= super::DAILY_TRACKS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let Ok(candidate) = self.daily_batch(cookie).await else {
+                break;
+            };
+            if candidate.len() > tracks.len() {
+                tracks = candidate;
+            }
+        }
+        Ok(tracks)
+    }
+
+    async fn daily_batch(&self, cookie: Option<&str>) -> Result<Vec<Media>> {
+        let body = self
+            .call(
+                Protocol::WebIos,
+                "/api/v3/discovery/recommend/songs",
+                json!({"afresh": false}),
+                cookie,
+            )
+            .await?;
+        let songs = body["data"]["dailySongs"]
+            .as_array()
+            .filter(|songs| !songs.is_empty())
+            .context("网易云未返回每日推荐列表")?;
+        songs
+            .iter()
+            .map(|track| song(track).context("网易云返回了不完整的每日推荐曲目"))
+            .collect()
     }
 
     pub async fn search(
@@ -885,12 +907,20 @@ impl Netease {
         data["e_r"] = json!(false);
         headers.insert(REFERER, format!("{SITE}/").parse()?);
         let (url, form) = match protocol {
-            Protocol::Web => {
+            Protocol::Web | Protocol::WebIos => {
                 headers.insert(USER_AGENT, "Mozilla/5.0 AppleWebKit/537.36 Longa".parse()?);
+                let os = if matches!(protocol, Protocol::WebIos) {
+                    "ios"
+                } else {
+                    "pc"
+                };
                 headers.insert(
                     COOKIE,
-                    format!("os=pc; deviceId={}; {session_cookie}", self.inner.device_id)
-                        .parse()?,
+                    format!(
+                        "os={os}; deviceId={}; {session_cookie}",
+                        self.inner.device_id
+                    )
+                    .parse()?,
                 );
                 data["csrf_token"] = json!(csrf);
                 (format!("{SITE}/weapi{suffix}"), weapi(&data)?)
