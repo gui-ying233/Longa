@@ -498,12 +498,12 @@ impl Netease {
                 let body = self
                     .call(
                         Protocol::Web,
-                        "/api/discovery/recommend/songs",
+                        "/api/v3/discovery/recommend/songs",
                         json!({"afresh": false}),
                         cookie,
                     )
                     .await?;
-                body["recommend"]
+                body["data"]["dailySongs"]
                     .as_array()
                     .context("网易云未返回每日推荐列表")?
                     .iter()

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -345,16 +345,23 @@ impl Library {
         } else {
             match current {
                 Ok(mut items) => {
-                    if let Items::Songs(tracks) = &mut items
-                        && key.1 == Content::Songs(Source::Likes)
-                    {
-                        entry.reconcile_likes(Arc::make_mut(tracks));
-                    }
-                    if entry
-                        .snapshot
-                        .as_ref()
-                        .is_none_or(|snapshot| snapshot.items != items)
-                    {
+                    let refreshed_day = match (&key.1, &mut items) {
+                        (Content::Songs(Source::Likes), Items::Songs(tracks)) => {
+                            entry.reconcile_likes(Arc::make_mut(tracks));
+                            None
+                        }
+                        (Content::Songs(Source::Daily), Items::Songs(tracks)) => {
+                            let today = recommendation_day(timestamp());
+                            entry.reconcile_daily(Arc::make_mut(tracks), today);
+                            Some(today)
+                        }
+                        _ => None,
+                    };
+                    if entry.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.items != items
+                            || refreshed_day
+                                .is_some_and(|day| recommendation_day(snapshot.revision) != day)
+                    }) {
                         let snapshot = Snapshot {
                             revision: revision(entry),
                             items,
@@ -453,6 +460,22 @@ impl Library {
 }
 
 impl Entry {
+    fn reconcile_daily(&self, tracks: &mut Vec<Media>, today: u64) {
+        let Some(Snapshot {
+            revision,
+            items: Items::Songs(previous),
+        }) = &self.snapshot
+        else {
+            return;
+        };
+        if recommendation_day(*revision) == today {
+            let mut seen: HashSet<_> = previous.iter().map(|track| track.id).collect();
+            let mut combined = previous.as_ref().clone();
+            combined.extend(tracks.drain(..).filter(|track| seen.insert(track.id)));
+            *tracks = combined;
+        }
+    }
+
     fn reconcile_likes(&mut self, tracks: &mut Vec<Media>) {
         let now = Instant::now();
         self.recent_likes.retain(|change| change.until > now);
@@ -485,7 +508,7 @@ impl LikeChange {
 impl Key {
     fn filename(&self) -> String {
         if self.1 == Content::Songs(Source::Daily) {
-            return format!("{}-daily.json", self.0);
+            return format!("{}-daily-v3.json", self.0);
         }
         let hash = Sha256::digest(format!("{:?}", self.1));
         format!("{}-{}.json", self.0, hex::encode(hash))
@@ -497,6 +520,12 @@ fn revision(entry: &Entry) -> u64 {
     entry.snapshot.as_ref().map_or(time, |snapshot| {
         time.max(snapshot.revision.saturating_add(1))
     })
+}
+
+fn recommendation_day(timestamp_ms: u64) -> u64 {
+    const DAY_MS: u64 = 86_400_000;
+    const RESET_UTC_MS: u64 = 22 * 3_600_000;
+    timestamp_ms.saturating_add(DAY_MS - RESET_UTC_MS) / DAY_MS
 }
 
 fn timestamp() -> u64 {
