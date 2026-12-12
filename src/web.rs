@@ -41,7 +41,7 @@ use crate::{
         ProxySettings, Quality, Settings, Shortcut, Shortcuts, Source, Status, Theme,
     },
     network::{Resource, Transport},
-    playback::{Action, Player, audio},
+    playback::{Action, LikeConflict, Player, audio},
     storage::{Storage, credentials},
 };
 
@@ -312,7 +312,7 @@ impl Web {
             "position_ms": state.position_ms, "duration_ms": state.duration_ms,
             "preview": state.preview,
             "status": state.status, "volume": state.volume, "muted": state.muted, "mode": state.mode,
-            "liked": state.liked, "error": state.error,
+            "liked": state.liked, "likes_revision": state.likes_revision, "error": state.error,
             "source": state.source.as_ref().map(source_name),
             "profile": self.netease.profile(),
         })
@@ -348,6 +348,8 @@ impl From<anyhow::Error> for WebError {
     fn from(error: anyhow::Error) -> Self {
         let code = if error.downcast_ref::<SignInRequired>().is_some() {
             StatusCode::FORBIDDEN
+        } else if error.downcast_ref::<LikeConflict>().is_some() {
+            StatusCode::CONFLICT
         } else {
             StatusCode::BAD_GATEWAY
         };
@@ -754,22 +756,10 @@ async fn player(
             let id = track
                 .parse()
                 .map_err(|_| WebError(StatusCode::BAD_REQUEST, "曲目编号无效".into()))?;
-            let playback = web.player.snapshot();
-            let Some(media) = playback
-                .track
-                .filter(|media| media.id == id && media.kind == MediaKind::Song)
-            else {
-                return Err(WebError(StatusCode::CONFLICT, "当前曲目已切换".into()));
-            };
-            let owner = web.netease.set_like(id, like).await?;
-            if web.netease.profile().map(|profile| profile.id) != Some(owner) {
-                return Err(WebError(
-                    StatusCode::CONFLICT,
-                    "账号已切换，请刷新列表".into(),
-                ));
-            }
-            web.player.update_like(id, like);
-            web.library.record_like(owner, &media, like).await;
+            web.player
+                .set_like(id, like)?
+                .await
+                .context("播放服务已停止")??;
             return Ok(Json(json!({"liked": like})));
         }
     };

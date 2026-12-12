@@ -129,6 +129,7 @@ pub struct StreamLocation {
     pub url: Url,
     pub extension: Option<String>,
     pub preview: Option<Preview>,
+    pub length: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -377,8 +378,9 @@ impl Netease {
             .collect())
     }
 
-    pub async fn set_like(&self, id: u64, like: bool) -> Result<u64> {
+    pub async fn set_like(&self, account: u64, id: u64, like: bool) -> Result<()> {
         let user = self.account()?;
+        ensure!(user.profile.id == account, "账号已切换，请刷新列表");
         let (response, _) = self
             .request(
                 Protocol::APP,
@@ -393,7 +395,7 @@ impl Netease {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             if self.liked_ids_for(&user).await?.contains(&id) == like {
-                return Ok(user.profile.id);
+                return Ok(());
             }
         }
         bail!("网易云的喜欢列表尚未确认这次操作")
@@ -868,6 +870,11 @@ impl Netease {
                 url: Url::parse(url).context("网易云返回了无效的音源地址")?,
                 extension: text(&item["type"]).map(str::to_owned),
                 preview: excerpt,
+                length: if excerpt.is_none() {
+                    number(&item["size"]).filter(|size| *size > 0)
+                } else {
+                    None
+                },
             };
             if location.preview.is_none() {
                 return Ok(location);

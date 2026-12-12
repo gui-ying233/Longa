@@ -453,11 +453,9 @@ impl Library {
             items: Items::Songs(items),
             ..
         }) = &entry.snapshot
+            && items.iter().any(|track| track.id == media.id) != liked
         {
             let mut songs = items.as_ref().clone();
-            if liked {
-                songs.retain(|track| track.id != media.id);
-            }
             change.apply(&mut songs);
             let snapshot = Snapshot {
                 revision: revision(entry),

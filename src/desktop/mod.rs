@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     DesktopEvent,
     library::Library,
-    model::{Shortcut, ShortcutAction, ShortcutScope, Shortcuts},
+    model::{MediaKind, Shortcut, ShortcutAction, ShortcutScope, Shortcuts},
     playback::{Action, Player},
     storage::Storage,
 };
@@ -226,6 +226,24 @@ impl Controller {
             ShortcutAction::VolumeUp => Action::VolumeStep(0.05),
             ShortcutAction::VolumeDown => Action::VolumeStep(-0.05),
             ShortcutAction::DesktopLyrics => return self.set_lyrics(self.lyrics.is_none(), target),
+            ShortcutAction::Like | ShortcutAction::Unlike => {
+                if let Some(track) = self
+                    .player
+                    .snapshot()
+                    .track
+                    .filter(|track| track.kind == MediaKind::Song)
+                {
+                    let result = self
+                        .player
+                        .set_like(track.id, action == ShortcutAction::Like)?;
+                    self.io.spawn(async move {
+                        if let Ok(Err(error)) = result.await {
+                            eprintln!("Longa: 快捷键：{error:#}");
+                        }
+                    });
+                }
+                return Ok(());
+            }
         };
         let player = self.player.clone();
         self.io.spawn(async move {

@@ -5,7 +5,7 @@ export type Mode = 'order' | 'shuffle' | 'repeat_all' | 'repeat_one' | 'heart'
 export type Status = 'paused' | 'buffering' | 'recovering' | 'playing' | 'restarting'
 export type TrackKind = 'song' | 'episode'
 export type Source = 'likes' | 'daily' | 'fm' | 'podcast' | 'playlist' | 'album' | 'artist'
-export type ShortcutAction = 'toggle' | 'previous' | 'next' | 'volume_up' | 'volume_down' | 'desktop_lyrics'
+export type ShortcutAction = 'toggle' | 'previous' | 'next' | 'volume_up' | 'volume_down' | 'desktop_lyrics' | 'like' | 'unlike'
 export type ShortcutScope = 'global' | 'web'
 
 export interface Shortcut {
@@ -60,6 +60,7 @@ export interface Playback {
   volume: number
   muted: boolean
   liked: boolean
+  likes_revision: number
   error: string | null
   source: Source | 'heart' | 'search' | null
   profile: Profile | null

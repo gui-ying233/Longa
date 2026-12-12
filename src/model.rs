@@ -55,6 +55,8 @@ pub enum ShortcutAction {
     VolumeUp,
     VolumeDown,
     DesktopLyrics,
+    Like,
+    Unlike,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -237,6 +239,7 @@ pub enum Status {
 
 #[derive(Clone, Debug, Default)]
 pub struct Playback {
+    pub account_id: Option<u64>,
     pub track: Option<Media>,
     pub position_ms: u64,
     pub duration_ms: u64,
@@ -246,6 +249,7 @@ pub struct Playback {
     pub volume: Volume,
     pub muted: bool,
     pub liked: bool,
+    pub likes_revision: u64,
     pub error: Option<String>,
     pub source: Option<Source>,
     pub media_active: bool,

@@ -14,11 +14,12 @@ pub mod audio;
 mod cache;
 mod output;
 mod resample;
+mod stream;
 
 use crate::{
     library::{
         Library,
-        netease::{MediaUnavailable, Netease},
+        netease::{MediaUnavailable, Netease, SignInRequired},
     },
     model::{Media, MediaKind, Mode, Playback, SavedPlayback, Source, Status, Volume},
     network::Interrupted,
@@ -66,15 +67,33 @@ type Request = (Action, oneshot::Sender<Result<()>>);
 pub struct Player {
     commands: mpsc::Sender<Request>,
     changes: watch::Receiver<Playback>,
-    likes: Arc<std::sync::Mutex<LikeState>>,
-    likes_changed: Arc<Notify>,
+    like_requests: mpsc::Sender<LikeRequest>,
 }
 
 #[derive(Default)]
 struct LikeState {
+    account: Option<u64>,
     revision: u64,
     ids: HashSet<u64>,
 }
+
+struct LikeRequest {
+    account: u64,
+    media: Media,
+    liked: bool,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Debug)]
+pub struct LikeConflict(&'static str);
+
+impl std::fmt::Display for LikeConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LikeConflict {}
 
 impl Player {
     pub fn new(storage: Storage, netease: Netease, library: Library, directory: PathBuf) -> Self {
@@ -93,6 +112,7 @@ impl Player {
             .index
             .and_then(|index| queue.items.get(index).cloned());
         let state = Playback {
+            account_id,
             mode: preferences.mode,
             volume: preferences.volume,
             position_ms: queue.position_ms,
@@ -108,8 +128,19 @@ impl Player {
         let (commands, receive_commands) = mpsc::channel(32);
         let (audio_tx, receive_audio) = mpsc::channel(16);
         let (async_tx, receive_async) = mpsc::channel(16);
-        let likes = Arc::new(std::sync::Mutex::new(LikeState::default()));
+        let likes = Arc::new(std::sync::Mutex::new(LikeState {
+            account: account_id,
+            ..LikeState::default()
+        }));
         let likes_changed = Arc::new(Notify::new());
+        let (like_requests, receive_likes) = mpsc::channel(8);
+        tokio::spawn(run_likes(
+            receive_likes,
+            netease.clone(),
+            library.clone(),
+            likes.clone(),
+            likes_changed.clone(),
+        ));
         let audio_cache = AudioCache::new(storage.audio_cache_dir());
         let actor = Actor {
             storage,
@@ -122,8 +153,8 @@ impl Player {
             publish,
             audio_tx,
             async_tx,
-            likes: likes.clone(),
-            likes_changed: likes_changed.clone(),
+            likes,
+            likes_changed,
             audio: None,
             upcoming: None,
             epoch: 0,
@@ -146,8 +177,7 @@ impl Player {
         Self {
             commands,
             changes,
-            likes,
-            likes_changed,
+            like_requests,
         }
     }
 
@@ -168,16 +198,61 @@ impl Player {
         self.changes.clone()
     }
 
-    pub fn update_like(&self, track: u64, liked: bool) {
-        let mut cache = self.likes.lock().unwrap();
-        cache.revision = cache.revision.wrapping_add(1);
-        if liked {
-            cache.ids.insert(track);
-        } else {
-            cache.ids.remove(&track);
+    pub fn set_like(&self, track: u64, liked: bool) -> Result<oneshot::Receiver<Result<()>>> {
+        let state = self.changes.borrow();
+        let media = state
+            .track
+            .as_ref()
+            .filter(|media| media.id == track && media.kind == MediaKind::Song)
+            .ok_or(LikeConflict("当前曲目已切换"))?
+            .clone();
+        let account = state.account_id.ok_or(SignInRequired)?;
+        let (reply, receive) = oneshot::channel();
+        self.like_requests
+            .try_send(LikeRequest {
+                account,
+                media,
+                liked,
+                reply,
+            })
+            .map_err(|_| anyhow!("暂时无法提交喜欢操作，请稍后重试"))?;
+        Ok(receive)
+    }
+}
+
+async fn run_likes(
+    mut requests: mpsc::Receiver<LikeRequest>,
+    netease: Netease,
+    library: Library,
+    likes: Arc<std::sync::Mutex<LikeState>>,
+    changed: Arc<Notify>,
+) {
+    while let Some(LikeRequest {
+        account,
+        media,
+        liked,
+        reply,
+    }) = requests.recv().await
+    {
+        let result = netease.set_like(account, media.id, liked).await;
+        if netease.profile().map(|profile| profile.id) != Some(account) {
+            let _ = reply.send(Err(LikeConflict("账号已切换，请刷新列表").into()));
+            continue;
         }
-        drop(cache);
-        self.likes_changed.notify_one();
+        if result.is_ok() {
+            library.record_like(account, &media, liked).await;
+            let mut cache = likes.lock().unwrap();
+            if cache.account == Some(account) {
+                cache.revision = cache.revision.wrapping_add(1);
+                if liked {
+                    cache.ids.insert(media.id);
+                } else {
+                    cache.ids.remove(&media.id);
+                }
+                changed.notify_one();
+            }
+        }
+        let _ = reply.send(result);
     }
 }
 
@@ -238,6 +313,9 @@ impl Actor {
                     let quit = matches!(command, Action::Quit);
                     let result = self.apply(command);
                     let quit = quit && result.is_ok();
+                    if quit {
+                        self.audio_cache.checkpoint().await;
+                    }
                     self.publish();
                     let _ = reply.send(result);
                     if quit { return; }
@@ -945,6 +1023,7 @@ impl Actor {
         self.shuffle.clear();
         self.history.clear();
         let mut likes = self.likes.lock().unwrap();
+        likes.account = id;
         likes.revision = likes.revision.wrapping_add(1);
         likes.ids.clear();
         drop(likes);
@@ -952,6 +1031,7 @@ impl Actor {
             account_id: id,
             ..SavedPlayback::default()
         };
+        self.state.account_id = id;
         self.state.track = None;
         self.state.position_ms = 0;
         self.state.duration_ms = 0;
@@ -1078,15 +1158,15 @@ impl Actor {
         }
     }
 
-    fn update_liked(&mut self) {
-        self.state.liked = self.state.track.as_ref().is_some_and(|track| {
-            track.kind == MediaKind::Song && self.likes.lock().unwrap().ids.contains(&track.id)
-        });
-    }
-
     fn publish(&mut self) {
         self.state.source = self.queue.source.clone();
-        self.update_liked();
+        {
+            let likes = self.likes.lock().unwrap();
+            self.state.likes_revision = likes.revision;
+            self.state.liked = self.state.track.as_ref().is_some_and(|track| {
+                track.kind == MediaKind::Song && likes.ids.contains(&track.id)
+            });
+        }
         self.publish.send_replace(self.state.clone());
     }
 

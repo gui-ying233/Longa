@@ -138,7 +138,7 @@ impl Storage {
     }
 }
 
-fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+pub(crate) fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(file.as_file_mut(), value)?;
     file.write_all(b"\n")?;

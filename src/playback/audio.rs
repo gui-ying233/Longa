@@ -1,28 +1,13 @@
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, SeekFrom},
     path::PathBuf,
-    pin::Pin,
     sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
-    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use axum::body::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait};
-use futures_util::{Stream, stream};
-use reqwest::{
-    StatusCode,
-    header::{
-        ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, RANGE, REFERER,
-    },
-};
 use ringbuf::{HeapProd, traits::Producer};
-use stream_download::{
-    Settings, StreamDownload,
-    source::{ContentLength, DecodeError, SourceStream, StreamOutcome},
-    storage::temp::TempStorageProvider,
-};
 use symphonia::core::{
     audio::{Channels, Position as ChannelPosition},
     errors::Error as DecodeFailure,
@@ -32,19 +17,18 @@ use symphonia::core::{
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::{
     library::netease::Netease,
     model::{OutputDevice, Preview, Quality},
-    network::{Interrupted, MediaDemand, Priority, Resource, Transport, retryable_status},
+    network::{Interrupted, MediaDemand, Priority},
 };
 
 use super::cache::{AudioCache, AudioSource};
 use super::output::{Output, OutputControl, Segment, prefill_frames};
 use super::resample::{Frame, StereoResampler};
 
-const MAX_MEDIA_BYTES: u64 = 768 * 1024 * 1024;
+use super::stream::{self, MediaRequest};
 
 pub enum Event {
     TrackDrained(u64),
@@ -90,6 +74,12 @@ struct Prepared {
     extension: Option<String>,
     preview: Option<Preview>,
     downloaded: Arc<OnceLock<bool>>,
+}
+
+struct DecodeWindow {
+    start_ms: u64,
+    remaining_ms: Option<u64>,
+    seek_mode: SeekMode,
 }
 
 pub struct Position {
@@ -270,6 +260,7 @@ async fn prepare(
         path: location.url.path().to_owned(),
         extension: location.extension,
         preview: location.preview,
+        length: location.length,
     };
     cache.authorize(&key, generation, &metadata);
     if let Some(file) = cache.open(&key, &metadata).await
@@ -277,36 +268,23 @@ async fn prepare(
     {
         return Ok(cached_audio(file, metadata));
     }
-    let buffer_path = Arc::new(OnceLock::new());
     let downloaded = Arc::new(OnceLock::new());
-    let source = HttpMedia::create(MediaRequest {
-        url: location.url,
-        transport: client.transport.clone(),
-        downloaded: downloaded.clone(),
-        buffer: buffer_path.clone(),
-        cache: cache.clone(),
-        key,
-        source: metadata.clone(),
-        segment,
-    })
-    .await
-    .map_err(|error| error.0)?;
-    let file = StreamDownload::from_stream(
-        source,
-        TempStorageProvider::with_tempfile_builder(move || {
-            let file = tempfile::NamedTempFile::new_in(&directory)?;
-            let _ = buffer_path.set(file.path().to_owned());
-            Ok(file)
-        }),
-        Settings::default()
-            .prefetch_bytes(32 * 1024)
-            .retry_timeout(Duration::from_secs(14)),
+    let (input, stop_download) = stream::open(
+        MediaRequest {
+            url: location.url,
+            transport: client.transport.clone(),
+            downloaded: downloaded.clone(),
+            cache: cache.clone(),
+            key,
+            source: metadata.clone(),
+            segment,
+        },
+        directory,
     )
-    .await
-    .map_err(|error| anyhow!("无法缓冲音频：{error}"))?;
+    .await?;
     Ok(Prepared {
-        stop_download: Some(file.cancellation_token()),
-        input: Box::new(LocalBuffer(file)),
+        stop_download: Some(stop_download),
+        input: Box::new(input),
         extension: metadata.extension,
         preview: metadata.preview,
         downloaded,
@@ -441,7 +419,7 @@ async fn render(
     });
     let demand = demand.or_else(|| selected.then(|| client.transport.media_starting()));
     let Prepared {
-        input,
+        mut input,
         stop_download,
         extension,
         preview,
@@ -472,13 +450,28 @@ async fn render(
         None => (request.start_ms, request.start_ms, None),
     };
     let _ = signal.start.set((position_ms, preview));
+    let streaming = stop_download.is_some();
     let mut worker = tokio::task::spawn_blocking({
         let signal = signal.clone();
         move || {
+            let seek_mode = if streaming
+                && offset_ms > 0
+                && extension.as_deref() == Some("mp3")
+                && mp3_has_constant_bitrate(input.as_mut())
+                    .map_err(|error| decoder_failure(error.into(), "无法读取 MP3 信息"))?
+            {
+                SeekMode::Coarse
+            } else {
+                SeekMode::Accurate
+            };
             decode(
                 input,
                 extension.as_deref(),
-                (offset_ms, remaining_ms),
+                DecodeWindow {
+                    start_ms: offset_ms,
+                    remaining_ms,
+                    seek_mode,
+                },
                 rate,
                 producer,
                 &signal,
@@ -501,13 +494,17 @@ async fn render(
 fn decode(
     input: Box<dyn MediaSource>,
     extension: Option<&str>,
-    window: (u64, Option<u64>),
+    window: DecodeWindow,
     rate: u32,
     mut producer: HeapProd<Frame>,
     signal: &Segment,
     mut demand: Option<MediaDemand>,
 ) -> Result<()> {
-    let (start_ms, remaining_ms) = window;
+    let DecodeWindow {
+        start_ms,
+        remaining_ms,
+        seek_mode,
+    } = window;
     let input = MediaSourceStream::new(input, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = extension {
@@ -533,7 +530,7 @@ fn decode(
     if start_ms > 0 {
         let seek = format
             .seek(
-                SeekMode::Accurate,
+                seek_mode,
                 SeekTo::Time {
                     time: Time::from_millis_u64(start_ms),
                     track_id: Some(track_id),
@@ -672,6 +669,55 @@ fn decode(
     Ok(())
 }
 
+fn mp3_has_constant_bitrate(input: &mut dyn MediaSource) -> io::Result<bool> {
+    const PROBE_BYTES: u64 = 52;
+    let Some(length) = input.byte_len().filter(|length| *length >= PROBE_BYTES) else {
+        return Ok(false);
+    };
+    let result = (|| {
+        let mut id3 = [0; 10];
+        input.read_exact(&mut id3)?;
+        let start = if &id3[..3] == b"ID3" {
+            let size_bytes = &id3[6..10];
+            if size_bytes.iter().any(|byte| byte & 0x80 != 0) {
+                return Ok(false);
+            }
+            let size = size_bytes
+                .iter()
+                .fold(0u64, |size, byte| (size << 7) | u64::from(*byte));
+            let footer = u64::from(id3[3] == 4 && id3[5] & 0x10 != 0) * 10;
+            10 + size + footer
+        } else {
+            0
+        };
+        if start + PROBE_BYTES > length.min(32 * 1024) {
+            return Ok(false);
+        }
+        input.seek(SeekFrom::Start(start))?;
+        let mut frame = [0; PROBE_BYTES as usize];
+        input.read_exact(&mut frame)?;
+        let header = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        if header >> 21 != 0x7ff || (header >> 17) & 3 != 1 {
+            return Ok(false);
+        }
+        let mono = (header >> 6) & 3 == 3;
+        let info = match ((header >> 19) & 3, mono) {
+            (3, true) | (0 | 2, false) => 21,
+            (3, false) => 36,
+            (0 | 2, true) => 13,
+            _ => return Ok(false),
+        };
+        // The frame and byte counts bound Symphonia's bitrate-based seek.
+        let tag = &frame[info..];
+        Ok(tag.starts_with(b"Info")
+            && tag[7] & 3 == 3
+            && u32::from_be_bytes(tag[8..12].try_into().unwrap()) != 0
+            && u64::from(u32::from_be_bytes(tag[12..16].try_into().unwrap())) == length - start)
+    })();
+    input.seek(SeekFrom::Start(0))?;
+    result
+}
+
 fn stereo_weights(channels: &Channels) -> Vec<Frame> {
     let Channels::Positioned(positions) = channels else {
         return Vec::new();
@@ -733,226 +779,5 @@ pub(super) fn output_failure(error: cpal::Error) -> anyhow::Error {
         | ErrorKind::UnsupportedOperation
         | ErrorKind::InvalidInput => anyhow!("输出设备暂时无法使用当前音频格式"),
         _ => RestartOutput("音频输出中断").into(),
-    }
-}
-
-struct LocalBuffer(StreamDownload<TempStorageProvider>);
-impl Read for LocalBuffer {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-impl Seek for LocalBuffer {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.0.seek(to)
-    }
-}
-impl MediaSource for LocalBuffer {
-    fn is_seekable(&self) -> bool {
-        self.0.content_length().is_some()
-    }
-    fn byte_len(&self) -> Option<u64> {
-        self.0.content_length()
-    }
-}
-
-struct MediaRequest {
-    url: Url,
-    transport: Transport,
-    downloaded: Arc<OnceLock<bool>>,
-    buffer: Arc<OnceLock<PathBuf>>,
-    cache: AudioCache,
-    key: String,
-    source: AudioSource,
-    segment: Arc<Segment>,
-}
-
-type DataStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
-
-struct HttpMedia {
-    request: MediaRequest,
-    size: Option<u64>,
-    ranges: bool,
-    stream: std::sync::Mutex<DataStream>,
-    reconnects: u8,
-}
-
-#[derive(Debug)]
-struct StreamError(anyhow::Error);
-impl std::fmt::Display for StreamError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-impl std::error::Error for StreamError {}
-impl DecodeError for StreamError {}
-
-impl HttpMedia {
-    async fn fetch(
-        request: &MediaRequest,
-        start: Option<u64>,
-        end: Option<u64>,
-    ) -> Result<(DataStream, Option<u64>, bool)> {
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT_ENCODING, "identity".parse()?);
-        headers.insert(REFERER, "https://music.163.com/".parse()?);
-        if let Some(start) = start {
-            let end = end
-                .and_then(|end| end.checked_sub(1))
-                .map(|end| end.to_string())
-                .unwrap_or_default();
-            headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
-        }
-        let transport = if request.segment.is_selected() {
-            request.transport.prioritized(Priority::Playback)
-        } else {
-            request.transport.clone()
-        };
-        let reply = transport
-            .get(Resource::Media, request.url.clone(), headers)
-            .await?;
-        let status = reply.response.status();
-        if retryable_status(status)
-            || matches!(
-                status,
-                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
-            )
-        {
-            return Err(Interrupted::with_message(format!(
-                "音源暂时无法连接（HTTP {}）",
-                status.as_u16()
-            )));
-        }
-        ensure!(status.is_success(), "音源连接失败（{}）", status.as_u16());
-        let headers = reply.response.headers();
-        let mime = headers
-            .get(CONTENT_TYPE)
-            .and_then(|type_| type_.to_str().ok())
-            .unwrap_or("");
-        ensure!(
-            !mime.starts_with("text/") && !mime.contains("json"),
-            "音源返回了无法播放的内容"
-        );
-        let size = if let Some(start) = start {
-            let range = headers
-                .get(CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("bytes "))
-                .and_then(|value| value.split_once('/'));
-            ensure!(
-                reply.response.status() == StatusCode::PARTIAL_CONTENT
-                    && range
-                        .and_then(|(span, _)| span.split_once('-'))
-                        .and_then(|(start, _)| start.parse().ok())
-                        == Some(start),
-                "音源不支持所需的续传位置"
-            );
-            range.and_then(|(_, total)| total.parse::<u64>().ok())
-        } else {
-            reply.response.content_length()
-        };
-        ensure!(size.unwrap_or_default() <= MAX_MEDIA_BYTES, "音源文件过大");
-        let ranges = headers
-            .get(ACCEPT_RANGES)
-            .and_then(|value| value.to_str().ok())
-            == Some("bytes")
-            || reply.response.status() == StatusCode::PARTIAL_CONTENT;
-        let body = stream::try_unfold(
-            (reply, start.unwrap_or_default()),
-            |(mut reply, read)| async move {
-                let next = tokio::select! {
-                    biased;
-                    _ = reply.cancellation.cancelled() => return Err(io::Error::other("代理设置已更改")),
-                    next = reply.response.chunk() => next.map_err(|error| io::Error::other(error.without_url()))?,
-                };
-                match next {
-                    Some(chunk) if read + chunk.len() as u64 <= MAX_MEDIA_BYTES => {
-                        Ok(Some((chunk.clone(), (reply, read + chunk.len() as u64))))
-                    }
-                    Some(_) => Err(io::Error::other("音源文件过大")),
-                    None => Ok(None),
-                }
-            },
-        );
-        Ok((Box::pin(body), size, ranges))
-    }
-}
-
-impl Stream for HttpMedia {
-    type Item = io::Result<Bytes>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut()
-            .stream
-            .get_mut()
-            .unwrap()
-            .as_mut()
-            .poll_next(cx)
-    }
-}
-impl SourceStream for HttpMedia {
-    type Params = MediaRequest;
-    type StreamCreationError = StreamError;
-
-    async fn create(request: MediaRequest) -> Result<Self, StreamError> {
-        let (body, size, ranges) = Self::fetch(&request, None, None)
-            .await
-            .map_err(StreamError)?;
-        Ok(Self {
-            request,
-            size,
-            ranges,
-            stream: std::sync::Mutex::new(body),
-            reconnects: 0,
-        })
-    }
-
-    fn content_length(&self) -> ContentLength {
-        self.size
-            .map(ContentLength::Static)
-            .unwrap_or_else(ContentLength::new_unknown)
-    }
-
-    async fn seek_range(&mut self, start: u64, end: Option<u64>) -> io::Result<()> {
-        if Some(start) == self.size {
-            *self.stream.get_mut().unwrap() = Box::pin(stream::empty());
-            return Ok(());
-        }
-        let (body, size, _) = Self::fetch(&self.request, Some(start), end)
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        if self.size.is_some() && size.is_some() && self.size != size {
-            return Err(io::Error::other("音源在续传时已更改"));
-        }
-        *self.stream.get_mut().unwrap() = body;
-        Ok(())
-    }
-
-    async fn reconnect(&mut self, position: u64) -> io::Result<()> {
-        self.reconnects += 1;
-        if self.reconnects > 2 {
-            return Err(io::Error::other("音源连接多次中断"));
-        }
-        self.seek_range(position, None).await
-    }
-
-    fn supports_seek(&self) -> bool {
-        self.ranges
-    }
-
-    async fn on_finish(
-        &mut self,
-        result: io::Result<()>,
-        outcome: StreamOutcome,
-    ) -> io::Result<()> {
-        let complete = result.is_ok() && outcome == StreamOutcome::Completed;
-        if complete && let Some(path) = self.request.buffer.get() {
-            self.request
-                .cache
-                .save(&self.request.key, &self.request.source, path)
-                .await;
-        }
-        let _ = self.request.downloaded.set(complete);
-        result
     }
 }

@@ -68,7 +68,7 @@ footer.append(strip)
 
 let playback: Playback = {
   profile: null, track: null, status: 'paused', position_ms: 0, duration_ms: 0,
-  preview: null, volume: .7, muted: false, mode: 'order', liked: false, error: null, source: null,
+  preview: null, volume: .7, muted: false, mode: 'order', liked: false, likes_revision: 0, error: null, source: null,
 }
 let settings: Settings
 let version = ''
@@ -205,6 +205,9 @@ function update(state: Playback): void {
     currentPlaybackView?.(state)
   }
   currentListView?.(state)
+  if (route === '/likes' && wasLoggedIn === state.profile?.id && prior.likes_revision !== state.likes_revision) {
+    refreshList?.()
+  }
 }
 
 function trackKey(track: Track | null): string {
@@ -246,12 +249,7 @@ async function control(command: PlayerCommand, errorTarget?: HTMLElement): Promi
   markStatus()
   try {
     const result = await api<Playback | { liked: boolean }>('/player', command)
-    if ('status' in result) {
-      update(result)
-    } else {
-      update({ ...playback, liked: result.liked })
-      if (route === '/likes') refreshList?.()
-    }
+    if ('status' in result) update(result)
     return true
   } catch (error) {
     const text = errorText(error)

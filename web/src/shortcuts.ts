@@ -4,6 +4,7 @@ import { button, el, errorText, message, page } from './ui'
 const groups: readonly [string, readonly [ShortcutAction, string][]][] = [
   ['播放控制', [['toggle', '播放／暂停'], ['previous', '上一首'], ['next', '下一首']]],
   ['音量', [['volume_up', '音量增加'], ['volume_down', '音量减少']]],
+  ['喜欢', [['like', '喜欢当前歌曲'], ['unlike', '取消喜欢当前歌曲']]],
   ['桌面歌词', [['desktop_lyrics', '开关桌面歌词']]],
 ]
 

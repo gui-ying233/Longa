@@ -1,31 +1,38 @@
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Preview;
+use crate::{model::Preview, storage::save_json};
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TRACKS: usize = 8;
 const ACCESS_FRESH: Duration = Duration::from_secs(4 * 60 * 60);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct AudioSource {
     pub path: String,
     pub extension: Option<String>,
     pub preview: Option<Preview>,
+    #[serde(default)]
+    pub length: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Record {
     source: AudioSource,
     length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranges: Option<Vec<Range<u64>>>,
 }
 
 #[derive(Clone)]
@@ -33,7 +40,7 @@ pub(super) struct AudioCache(Arc<Cache>);
 
 struct Cache {
     root: PathBuf,
-    files: Mutex<()>,
+    files: Mutex<HashMap<PathBuf, Weak<CacheBuffer>>>,
     access: Mutex<Access>,
 }
 
@@ -97,33 +104,58 @@ impl AudioCache {
         let entry = self.entry(key, source);
         let source = source.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = cache.0.files.lock().unwrap();
-            let metadata = File::open(entry.join("source.json")).ok()?;
-            let record: Record = serde_json::from_reader(&metadata).ok()?;
-            if record.source != source {
-                return None;
+            let files = cache.0.files.lock().unwrap();
+            if let Some(buffer) = files.get(&entry).and_then(Weak::upgrade) {
+                return (buffer.record.matches(&source) && buffer.complete())
+                    .then(|| buffer.reader().ok())
+                    .flatten();
             }
-            let file = File::open(entry.join("audio")).ok()?;
-            if file.metadata().ok()?.len() != record.length {
-                return None;
-            }
-            let _ = metadata.set_modified(SystemTime::now());
-            Some(file)
+            let (record, file) = Record::open(&entry, &source)?;
+            record.ranges.is_none().then_some(file)
         })
         .await
         .ok()
         .flatten()
     }
 
-    pub async fn save(&self, key: &str, source: &AudioSource, buffer: impl AsRef<Path>) {
+    pub async fn buffer(
+        &self,
+        key: &str,
+        source: &AudioSource,
+        length: Option<u64>,
+    ) -> Option<Arc<CacheBuffer>> {
         let cache = self.clone();
         let entry = self.entry(key, source);
-        let path = buffer.as_ref().to_owned();
-        let source = source.clone();
-        if let Ok(Err(error)) =
-            tokio::task::spawn_blocking(move || cache.write(&entry, &source, &path)).await
-        {
-            eprintln!("Longa: 无法缓存音源：{error}");
+        let mut source = source.clone();
+        source.length = length.or(source.length);
+        match tokio::task::spawn_blocking(move || cache.open_buffer(entry, source, length)).await {
+            Ok(Ok(buffer)) => buffer,
+            Ok(Err(error)) => {
+                eprintln!("Longa: 无法缓存音源：{error:#}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub async fn checkpoint(&self) {
+        let buffers: Vec<_> = self
+            .0
+            .files
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        if !buffers.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for buffer in buffers {
+                    if let Err(error) = buffer.checkpoint() {
+                        eprintln!("Longa: 无法记录音源缓存进度：{error:#}");
+                    }
+                }
+            })
+            .await;
         }
     }
 
@@ -136,35 +168,69 @@ impl AudioCache {
         self.0.root.join(format!("{key}-{variant}"))
     }
 
-    fn write(&self, entry: &Path, source: &AudioSource, buffer: &Path) -> io::Result<()> {
-        let length = buffer.metadata()?.len();
-        if length == 0 || length > MAX_BYTES {
-            return Ok(());
+    fn open_buffer(
+        &self,
+        entry: PathBuf,
+        source: AudioSource,
+        create_length: Option<u64>,
+    ) -> anyhow::Result<Option<Arc<CacheBuffer>>> {
+        let mut files = self.0.files.lock().unwrap();
+        if let Some(buffer) = files.get(&entry).and_then(Weak::upgrade) {
+            return Ok(buffer.record.matches(&source).then_some(buffer));
         }
-        let _guard = self.0.files.lock().unwrap();
-        fs::create_dir_all(&self.0.root)?;
-        let stage = tempfile::tempdir_in(&self.0.root)?;
-        let audio = stage.path().join("audio");
-        if fs::hard_link(buffer, &audio).is_err() {
-            fs::copy(buffer, audio)?;
+        let (mut record, dirty) = if let Some((record, _)) = Record::open(&entry, &source) {
+            (record, false)
+        } else if let Some(length) = create_length.filter(|length| (1..=MAX_BYTES).contains(length))
+        {
+            fs::create_dir_all(&entry)?;
+            match fs::remove_file(entry.join("source.json")) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+            (
+                Record {
+                    source,
+                    length,
+                    ranges: Some(Vec::new()),
+                },
+                true,
+            )
+        } else {
+            return Ok(None);
+        };
+        record.source.length = Some(record.length);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(dirty)
+            .truncate(dirty)
+            .open(entry.join("audio"))?;
+        let ranges = match record.ranges.take() {
+            Some(ranges) => ranges,
+            None => std::iter::once(0..record.length).collect(),
+        };
+        let buffer = Arc::new(CacheBuffer {
+            entry: entry.clone(),
+            record,
+            state: Mutex::new(BufferState {
+                file,
+                ranges,
+                dirty,
+                saved: Instant::now(),
+            }),
+        });
+        if dirty {
+            buffer.checkpoint()?;
         }
-        serde_json::to_writer(
-            File::create(stage.path().join("source.json"))?,
-            &Record {
-                source: source.clone(),
-                length,
-            },
-        )?;
-        match fs::remove_dir_all(entry) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
+        files.retain(|_, buffer| buffer.strong_count() > 0);
+        files.insert(entry.clone(), Arc::downgrade(&buffer));
+        if let Err(error) = self.trim(&files, &entry) {
+            eprintln!("Longa: 无法清理音源缓存：{error:#}");
         }
-        fs::rename(stage.path(), entry)?;
-        self.trim(entry)
+        Ok(Some(buffer))
     }
 
-    fn trim(&self, keep: &Path) -> io::Result<()> {
+    fn trim(&self, files: &HashMap<PathBuf, Weak<CacheBuffer>>, keep: &Path) -> io::Result<()> {
         let mut entries: Vec<_> = fs::read_dir(&self.0.root)?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -172,8 +238,9 @@ impl AudioCache {
                     return None;
                 }
                 let path = entry.path();
-                let info = path.join("source.json").metadata().ok()?;
-                let size = path.join("audio").metadata().ok()?.len();
+                let info = File::open(path.join("source.json")).ok()?;
+                let size = serde_json::from_reader::<_, Record>(&info).ok()?.length;
+                let info = info.metadata().ok()?;
                 Some((path, info.modified().ok(), size))
             })
             .collect();
@@ -184,10 +251,155 @@ impl AudioCache {
             if count <= MAX_TRACKS && bytes <= MAX_BYTES {
                 break;
             }
-            if fs::remove_dir_all(path).is_ok() {
+            if path != keep
+                && files
+                    .get(&path)
+                    .is_none_or(|buffer| buffer.strong_count() == 0)
+                && fs::remove_dir_all(path).is_ok()
+            {
                 count -= 1;
                 bytes -= size;
             }
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    fn matches(&self, source: &AudioSource) -> bool {
+        self.source.path == source.path
+            && self.source.extension == source.extension
+            && self.source.preview == source.preview
+            && source.length.or(self.source.length) == Some(self.length)
+    }
+
+    fn open(entry: &Path, source: &AudioSource) -> Option<(Self, File)> {
+        let metadata = File::open(entry.join("source.json")).ok()?;
+        let record: Record = serde_json::from_reader(&metadata).ok()?;
+        if !record.matches(source) || !(1..=MAX_BYTES).contains(&record.length) {
+            return None;
+        }
+        let file = File::open(entry.join("audio")).ok()?;
+        let size = file.metadata().ok()?.len();
+        let valid = if let Some(ranges) = &record.ranges {
+            size <= record.length
+                && ranges
+                    .iter()
+                    .all(|span| span.start < span.end && span.end <= size)
+                && ranges.windows(2).all(|pair| pair[0].end < pair[1].start)
+        } else {
+            size == record.length
+        };
+        if !valid {
+            return None;
+        }
+        let _ = metadata.set_modified(SystemTime::now());
+        Some((record, file))
+    }
+}
+
+pub(super) struct CacheBuffer {
+    entry: PathBuf,
+    record: Record,
+    state: Mutex<BufferState>,
+}
+
+struct BufferState {
+    file: File,
+    ranges: Vec<Range<u64>>,
+    dirty: bool,
+    saved: Instant,
+}
+
+impl CacheBuffer {
+    pub fn len(&self) -> u64 {
+        self.record.length
+    }
+
+    pub fn complete(&self) -> bool {
+        self.state.lock().unwrap().ranges.first() == Some(&(0..self.len()))
+    }
+
+    pub fn reader(&self) -> io::Result<File> {
+        File::open(self.entry.join("audio"))
+    }
+
+    pub fn span(&self, position: u64, end: u64) -> (bool, u64) {
+        let state = self.state.lock().unwrap();
+        let index = state.ranges.partition_point(|range| range.end <= position);
+        match state.ranges.get(index) {
+            Some(range) if range.start <= position => (true, end.min(range.end)),
+            Some(range) => (false, end.min(range.start)),
+            None => (false, end),
+        }
+    }
+
+    pub async fn read(self: Arc<Self>, start: u64, size: usize) -> io::Result<Bytes> {
+        tokio::task::spawn_blocking(move || {
+            let mut state = self.state.lock().unwrap();
+            state.file.seek(SeekFrom::Start(start))?;
+            let mut bytes = vec![0; size];
+            state.file.read_exact(&mut bytes)?;
+            Ok(Bytes::from(bytes))
+        })
+        .await?
+    }
+
+    pub fn write(&self, position: u64, bytes: &[u8]) -> io::Result<usize> {
+        let end = position.saturating_add(bytes.len() as u64);
+        if end > self.len() {
+            return Err(io::Error::other("音源数据超出文件范围"));
+        }
+        let mut state = self.state.lock().unwrap();
+        let first = state.ranges.partition_point(|range| range.end < position);
+        if state
+            .ranges
+            .get(first)
+            .is_some_and(|range| range.start <= position && end <= range.end)
+        {
+            return Ok(bytes.len());
+        }
+        state.file.seek(SeekFrom::Start(position))?;
+        let written = state.file.write(bytes)?;
+        if written != 0 {
+            let end = position + written as u64;
+            let last = state.ranges.partition_point(|range| range.start <= end);
+            let mut span = position..end;
+            if first < last {
+                span.start = span.start.min(state.ranges[first].start);
+                span.end = span.end.max(state.ranges[last - 1].end);
+            }
+            state.ranges.splice(first..last, std::iter::once(span));
+            state.dirty = true;
+        }
+        if state.saved.elapsed() >= CHECKPOINT_INTERVAL
+            && let Err(error) = self.save_ranges(&mut state)
+        {
+            eprintln!("Longa: 无法记录音源缓存进度：{error:#}");
+            state.saved = Instant::now();
+        }
+        Ok(written)
+    }
+
+    pub fn checkpoint(&self) -> anyhow::Result<()> {
+        self.save_ranges(&mut self.state.lock().unwrap())
+    }
+
+    fn save_ranges(&self, state: &mut BufferState) -> anyhow::Result<()> {
+        if state.dirty {
+            state.file.sync_data()?;
+            let complete = state.ranges.first() == Some(&(0..self.len()));
+            save_json(
+                &self.entry,
+                "source.json",
+                &Record {
+                    source: self.record.source.clone(),
+                    length: self.len(),
+                    ranges: (!complete).then(|| state.ranges.clone()),
+                },
+            )?;
+            state.dirty = false;
+            state.saved = Instant::now();
         }
         Ok(())
     }
