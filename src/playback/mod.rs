@@ -461,6 +461,9 @@ impl Actor {
                             0
                         }
                     });
+                    if self.state.mode == Mode::Shuffle {
+                        self.shuffle.retain(|&candidate| candidate != previous);
+                    }
                     self.select(previous, false, true);
                 }
             }
