@@ -81,6 +81,7 @@ let scope = new AbortController()
 let subscription = new AbortController()
 let transition: ViewTransition | undefined
 let navigation = 0
+let pendingTrackNavigation: number | undefined
 let renderedTrack: string | undefined
 let renderedFooter: string | undefined
 let prefetchedTrack: string | undefined
@@ -200,7 +201,7 @@ function update(state: Playback): void {
   }
   markStatus()
   if (paired && route === '/' && (renderedTrack !== creditKey(track) || (!track && wasLoggedIn !== state.profile?.id))) {
-    render()
+    renderPlaying()
   } else {
     currentPlaybackView?.(state)
   }
@@ -394,13 +395,61 @@ const views = [
 ] as const
 const titles = new Map<string, string>(views)
 
+function transitionView(type: 'navigation' | 'track', commit: () => void, finish?: () => void): void {
+  const root = document.documentElement
+  const clear = () => {
+    root.classList.remove('track-transition')
+    root.style.removeProperty('--transition-clip')
+  }
+  transition?.skipTransition()
+  if (motion.matches || !document.startViewTransition || document.visibilityState !== 'visible') {
+    transition = undefined
+    clear()
+    commit()
+    finish?.()
+    return
+  }
+  const panel = main.getBoundingClientRect()
+  const insets = [panel.top, innerWidth - panel.right, innerHeight - panel.bottom, panel.left]
+  root.style.setProperty('--transition-clip',
+    'inset(' + insets.map(edge => Math.max(0, edge) + 'px').join(' ') + ')')
+  root.classList.toggle('track-transition', type === 'track')
+  const active = document.startViewTransition(commit)
+  transition = active
+  const complete = () => {
+    if (transition !== active) return
+    transition = undefined
+    clear()
+    finish?.()
+  }
+  void active.finished.then(complete, complete)
+}
+
+function renderPlaying(): void {
+  const serial = navigation
+  if (pendingTrackNavigation === serial) return
+  pendingTrackNavigation = serial
+  const onPlayingPage = () => serial === navigation && route === '/'
+  const commit = () => {
+    if (pendingTrackNavigation === serial) pendingTrackNavigation = undefined
+    if (onPlayingPage()) render()
+  }
+  const show = () => {
+    const title = main.querySelector('.track-head h1')?.textContent
+    const next = playback.track?.title
+    if (onPlayingPage() && title && next && title !== next) transitionView('track', commit)
+    else commit()
+  }
+  if (transition) void transition.finished.then(show, show)
+  else show()
+}
+
 function navigate(href: string, kind: 'push' | 'back' = 'push', detail?: string): void {
   const target = new URL(href, location.origin)
   const path = target.pathname
   const nextAddress = path + target.search
   if (!paired || (kind === 'push' && address === nextAddress)) return
   const serial = ++navigation
-  transition?.skipTransition()
   const commit = () => {
     if (serial !== navigation) return
     if (kind === 'push') {
@@ -417,22 +466,7 @@ function navigate(href: string, kind: 'push' | 'back' = 'push', detail?: string)
     const target = main.querySelector<HTMLElement>('[data-initial-focus]') ?? main.querySelector('h1')
     target?.focus({ preventScroll: true })
   }
-  if (motion.matches || !document.startViewTransition || document.visibilityState !== 'visible') {
-    document.documentElement.style.removeProperty('--transition-clip')
-    commit()
-    focus()
-    return
-  }
-  const panel = main.getBoundingClientRect()
-  const insets = [panel.top, innerWidth - panel.right, innerHeight - panel.bottom, panel.left]
-  document.documentElement.style.setProperty('--transition-clip',
-    'inset(' + insets.map(edge => Math.max(0, edge) + 'px').join(' ') + ')')
-  transition = document.startViewTransition(commit)
-  const finish = () => {
-    if (serial === navigation) document.documentElement.style.removeProperty('--transition-clip')
-    focus()
-  }
-  void transition.finished.then(finish, finish)
+  transitionView('navigation', commit, focus)
 }
 
 document.addEventListener('click', event => {
