@@ -641,14 +641,13 @@ async fn events(
     let stop = web.listener.stop.clone().cancelled_owned();
     let moved = WatchStream::from_changes(web.listener.moved.subscribe())
         .map(|port| Ok::<Event, Infallible>(Event::default().event("port").data(port.to_string())));
-    let desktop_lyrics =
-        WatchStream::new(web.desktop.subscribe_lyrics_visibility()).map(|enabled| {
-            Ok::<Event, Infallible>(
-                Event::default()
-                    .event("desktop-lyrics")
-                    .data(enabled.to_string()),
-            )
-        });
+    let desktop_lyrics = WatchStream::new(web.desktop.subscribe_lyrics_window()).map(|window| {
+        Ok::<Event, Infallible>(
+            Event::default()
+                .event("desktop-lyrics")
+                .data(window.is_some().to_string()),
+        )
+    });
     let updates = WatchStream::new(web.player.subscribe()).map(move |state| {
         let _page = &presence;
         Ok::<Event, Infallible>(Event::default().data(web.playback(&state).to_string()))

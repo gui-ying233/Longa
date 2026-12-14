@@ -1,4 +1,3 @@
-use serde::Serialize;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event_loop::EventLoopWindowTarget,
@@ -22,7 +21,7 @@ pub use mac::Window;
 #[cfg(windows)]
 pub use windows::Window;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     line: String,
     translation: Option<String>,
@@ -53,12 +52,6 @@ impl Frame {
             translation: None,
         }
     }
-}
-
-pub enum WindowAction {
-    #[cfg(target_os = "macos")]
-    Drag,
-    Close,
 }
 
 fn builder(target: &EventLoopWindowTarget<DesktopEvent>) -> WindowBuilder {

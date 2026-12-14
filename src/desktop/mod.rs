@@ -32,7 +32,7 @@ pub mod update;
 #[derive(Clone)]
 pub struct Desktop {
     events: EventLoopProxy<DesktopEvent>,
-    lyrics_visible: watch::Sender<bool>,
+    lyrics_window: watch::Sender<Option<WindowId>>,
 }
 
 pub enum Request {
@@ -60,7 +60,6 @@ pub struct Controller {
     registered: Bindings,
     shortcut_error: Option<String>,
     lyrics: Option<lyrics::Window>,
-    latest: Option<lyrics::Frame>,
     media: Option<media::Session>,
 }
 
@@ -68,12 +67,12 @@ impl Desktop {
     pub fn new(events: EventLoopProxy<DesktopEvent>) -> Self {
         Self {
             events,
-            lyrics_visible: watch::channel(false).0,
+            lyrics_window: watch::channel(None).0,
         }
     }
 
-    pub fn subscribe_lyrics_visibility(&self) -> watch::Receiver<bool> {
-        self.lyrics_visible.subscribe()
+    pub fn subscribe_lyrics_window(&self) -> watch::Receiver<Option<WindowId>> {
+        self.lyrics_window.subscribe()
     }
 
     pub async fn request(&self, request: Request) -> Result<Status> {
@@ -101,7 +100,7 @@ impl Controller {
             desktop.clone(),
             player.subscribe(),
             library.clone(),
-            desktop.subscribe_lyrics_visibility(),
+            desktop.subscribe_lyrics_window(),
         ));
         Self {
             desktop,
@@ -112,7 +111,6 @@ impl Controller {
             registered: Bindings::default(),
             shortcut_error: None,
             lyrics: None,
-            latest: None,
             media: None,
         }
     }
@@ -252,38 +250,19 @@ impl Controller {
         Ok(())
     }
 
-    pub fn lyrics_action(
-        &mut self,
-        action: lyrics::WindowAction,
-        target: &EventLoopWindowTarget<DesktopEvent>,
-    ) {
-        match action {
-            #[cfg(target_os = "macos")]
-            lyrics::WindowAction::Drag => {
-                if let Some(window) = &self.lyrics {
-                    window.drag();
-                }
-            }
-            lyrics::WindowAction::Close => {
-                if let Err(error) = self.set_lyrics(false, target) {
-                    eprintln!("Longa: 桌面歌词：{error:#}");
-                }
-            }
+    pub fn close_lyrics(&mut self, id: WindowId, target: &EventLoopWindowTarget<DesktopEvent>) {
+        if self.lyrics.as_ref().is_some_and(|window| window.id() == id)
+            && let Err(error) = self.set_lyrics(false, target)
+        {
+            eprintln!("Longa: 桌面歌词：{error:#}");
         }
     }
 
-    pub fn owns_window(&self, id: WindowId) -> bool {
-        self.lyrics.as_ref().is_some_and(|lyrics| lyrics.id() == id)
-    }
-
-    pub fn frame(&mut self, frame: lyrics::Frame) {
-        self.latest = Some(frame);
-        self.redraw();
-    }
-
-    pub fn redraw(&self) {
-        if let (Some(window), Some(frame)) = (&self.lyrics, &self.latest) {
-            window.show(frame);
+    pub fn frame(&self, id: WindowId, frame: lyrics::Frame) {
+        if let Some(window) = &self.lyrics
+            && window.id() == id
+        {
+            window.show(&frame);
         }
     }
 
@@ -310,11 +289,12 @@ impl Controller {
         target: &EventLoopWindowTarget<DesktopEvent>,
     ) -> Result<()> {
         if enabled && self.lyrics.is_none() {
-            self.lyrics = Some(lyrics::Window::open(target, self.desktop.clone())?);
-            self.desktop.lyrics_visible.send_replace(true);
+            let window = lyrics::Window::open(target, self.desktop.clone())?;
+            let id = window.id();
+            self.lyrics = Some(window);
+            self.desktop.lyrics_window.send_replace(Some(id));
         } else if !enabled && self.lyrics.take().is_some() {
-            self.latest = None;
-            self.desktop.lyrics_visible.send_replace(false);
+            self.desktop.lyrics_window.send_replace(None);
         }
         Ok(())
     }
@@ -420,28 +400,32 @@ async fn follow_lyrics(
     desktop: Desktop,
     player: watch::Receiver<crate::model::Playback>,
     library: Library,
-    mut enabled: watch::Receiver<bool>,
+    mut window: watch::Receiver<Option<WindowId>>,
 ) {
     let mut previous = None;
     loop {
-        if !*enabled.borrow_and_update() {
+        let current = *window.borrow_and_update();
+        let Some(id) = current else {
             previous = None;
-            if enabled.changed().await.is_err() {
+            if window.changed().await.is_err() {
                 return;
             }
             continue;
-        }
+        };
         let state = player.borrow().clone();
         let frame = lyrics::Frame::from_playback(&state, &library).await;
-        if previous.as_ref() != Some(&frame) {
-            if !desktop.post(DesktopEvent::LyricsFrame(frame.clone())) {
+        if !previous
+            .as_ref()
+            .is_some_and(|(old_id, old_frame)| *old_id == id && *old_frame == frame)
+        {
+            if !desktop.post(DesktopEvent::LyricsFrame(id, frame.clone())) {
                 return;
             }
-            previous = Some(frame);
+            previous = Some((id, frame));
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-            result = enabled.changed() => if result.is_err() { return; }
+            result = window.changed() => if result.is_err() { return; }
         }
     }
 }

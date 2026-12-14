@@ -40,7 +40,7 @@ use windows_sys::{
     w,
 };
 
-use super::{Frame, WindowAction, builder};
+use super::{Frame, builder};
 use crate::{DesktopEvent, desktop::Desktop};
 
 const BACKGROUND: u32 = 0x141414;
@@ -55,6 +55,7 @@ pub struct Window {
 
 struct Caption {
     hwnd: HWND,
+    id: WindowId,
     line: Child,
     translation: Child,
     close: Child,
@@ -82,6 +83,7 @@ impl Window {
         let label = SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS;
         let caption = Box::new(Caption {
             hwnd,
+            id: host.id(),
             line: Child::new(hwnd, w!("STATIC"), w!("暂无歌词"), label | WS_VISIBLE)?,
             translation: Child::new(hwnd, w!("STATIC"), w!(""), label)?,
             close: Child::new(
@@ -303,9 +305,7 @@ unsafe extern "system" fn subclass(
             }
         }
         WM_COMMAND if lparam as HWND == caption.close.0 => {
-            caption
-                .desktop
-                .post(DesktopEvent::LyricsAction(WindowAction::Close));
+            caption.desktop.post(DesktopEvent::CloseLyrics(caption.id));
             return 0;
         }
         WM_SIZE if hwnd == caption.hwnd => caption.layout(),

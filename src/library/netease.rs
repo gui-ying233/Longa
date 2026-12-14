@@ -389,16 +389,7 @@ impl Netease {
                 Some(&user.cookie),
             )
             .await?;
-        check_response_code(response_code(&response).context("网易云未确认喜欢操作")?)?;
-        for delay in [0, 400, 1000] {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            if self.liked_ids_for(&user).await?.contains(&id) == like {
-                return Ok(());
-            }
-        }
-        bail!("网易云的喜欢列表尚未确认这次操作")
+        check_response_code(response_code(&response).context("网易云未确认喜欢操作")?)
     }
 
     async fn user_playlists(&self, user: &Session, offset: usize) -> Result<Value> {

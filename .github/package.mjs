@@ -15,7 +15,7 @@ const assets = resolve('assets')
 const destination = join(target, 'release-assets')
 const staging = mkdtempSync(join(tmpdir(), 'longa-package-'))
 const macos = platform === 'macos'
-const format = macos ? 'dmg' : 'nsis'
+const format = macos ? 'app' : 'nsis'
 const file = macos ? name : name + '.exe'
 const macTargets = [
   { triple: 'aarch64-apple-darwin', suffix: 'mac-arm64.dmg', archs: ['arm64'] },
@@ -49,6 +49,12 @@ function prepareMac() {
     entitlements: join(assets, 'Automation.plist'),
     signingIdentity: process.env.LONGA_MACOS_SIGNING_IDENTITY || '-',
   }
+  const tools = join(staging, 'dmg-tools')
+  run('python3', ['-m', 'venv', tools])
+  run(join(tools, 'bin', 'python'), [
+    '-m', 'pip', '--isolated', '--disable-pip-version-check', 'install', '--no-user', 'dmgbuild==2.0.0',
+  ])
+  return join(tools, 'bin', 'dmgbuild')
 }
 
 function prepareWindows() {
@@ -70,13 +76,37 @@ function prepareWindows() {
   config.nsis = {
     template: resolve('.github/installer.nsi'),
     installerIcon: join(assets, 'Longa.ico'),
+    headerImage: join(assets, 'installer-header.bmp'),
     languages: ['SimpChinese', 'English'],
   }
+}
+
+function makeDmg(dmgbuild, output) {
+  const layout = join(output, 'layout.json')
+  const installer = join(output, `${name}.dmg`)
+  writeFileSync(layout, JSON.stringify({
+    title: name,
+    icon: join(assets, 'Longa.icns'),
+    background: join(assets, 'installer-dmg.png'),
+    format: 'UDZO',
+    'icon-size': 96,
+    'text-size': 13,
+    window: { size: { width: 520, height: 300 } },
+    contents: [
+      { path: join(output, `${name}.app`), type: 'file', x: 145, y: 112 },
+      { path: '/Applications', type: 'link', x: 375, y: 112 },
+    ],
+  }))
+  run(dmgbuild, ['-s', layout, name, installer])
+  const identity = config.macos.signingIdentity
+  run('codesign', ['--sign', identity, ...(identity === '-' ? [] : ['--timestamp']), installer])
+  return installer
 }
 
 function verifyMac(installer, expected) {
   const mount = mkdtempSync(join(staging, 'mount-'))
   run('hdiutil', ['verify', '-quiet', installer])
+  run('codesign', ['--verify', '--strict', installer])
   run('hdiutil', ['attach', '-quiet', '-nobrowse', '-readonly', '-mountpoint', mount, installer])
   try {
     const app = join(mount, name + '.app')
@@ -107,7 +137,7 @@ function verifyWindows(installer, input) {
   return 'Authenticode'
 }
 
-function packageInstaller(cli, { triple, suffix, archs }) {
+function packageInstaller(cli, { triple, suffix, archs }, dmgbuild) {
   const input = join(staging, triple, 'input')
   const output = join(staging, triple, 'output')
   mkdirSync(input, { recursive: true })
@@ -120,9 +150,14 @@ function packageInstaller(cli, { triple, suffix, archs }) {
   }
   const options = { ...config, targetTriple: triple, binariesDir: input, outDir: output }
   run(process.execPath, [cli, '--config', JSON.stringify(options), '--formats', format])
-  const produced = readdirSync(output).filter(entry => entry.endsWith(macos ? '.dmg' : '-setup.exe'))
-  if (produced.length !== 1) throw new Error(`Expected a single ${format} installer`)
-  const installer = join(output, produced[0])
+  let installer
+  if (dmgbuild) {
+    installer = makeDmg(dmgbuild, output)
+  } else {
+    const produced = readdirSync(output).filter(entry => entry.endsWith('-setup.exe'))
+    if (produced.length !== 1) throw new Error('Expected a single NSIS installer')
+    installer = join(output, produced[0])
+  }
   const signing = macos ? verifyMac(installer, archs) : verifyWindows(installer, input)
   copyFileSync(installer, join(destination, `${name}-${version}-${suffix}`))
   return signing
@@ -133,8 +168,8 @@ try {
   const pkg = require.resolve('@crabnebula/packager/package.json')
   const cli = join(dirname(pkg), JSON.parse(readFileSync(pkg, 'utf8')).bin.packager)
   mkdirSync(destination, { recursive: true })
-  if (macos) prepareMac()
-  else prepareWindows()
+  const dmgbuild = macos ? prepareMac() : undefined
+  if (!macos) prepareWindows()
   const installers = macos ? [...macTargets] : [
     { triple: 'x86_64-pc-windows-msvc', suffix: 'windows-x64-setup.exe' },
   ]
@@ -146,7 +181,7 @@ try {
       rmSync(join(destination, `${name}-${version}-${suffix}`), { force: true })
     }
   }
-  const signatures = new Set(installers.map(installer => packageInstaller(cli, installer)))
+  const signatures = new Set(installers.map(installer => packageInstaller(cli, installer, dmgbuild)))
   if (signatures.size !== 1) throw new Error('Inconsistent installer signing status')
   writeFileSync(join(destination, `${platform}-signing.txt`), [...signatures][0] + '\n')
 } finally {

@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use tao::{
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
+    window::WindowId,
 };
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
@@ -38,11 +39,9 @@ enum DesktopEvent {
         tokio::sync::oneshot::Sender<Result<desktop::Status>>,
     ),
     HotKey(u32),
-    LyricsAction(desktop::lyrics::WindowAction),
-    LyricsFrame(desktop::lyrics::Frame),
+    CloseLyrics(WindowId),
+    LyricsFrame(WindowId, desktop::lyrics::Frame),
     Media(desktop::media::Update),
-    #[cfg(target_os = "macos")]
-    LyricsReady,
 }
 
 const TRAY_QUIT: &str = "quit-longa";
@@ -254,19 +253,17 @@ fn run() -> Result<()> {
                 let _ = reply.send(controller.handle(request, target));
             }
             Event::UserEvent(DesktopEvent::HotKey(id)) => controller.hotkey(id, target),
-            Event::UserEvent(DesktopEvent::LyricsAction(action)) => {
-                controller.lyrics_action(action, target)
+            Event::UserEvent(DesktopEvent::CloseLyrics(id)) => {
+                controller.close_lyrics(id, target);
             }
-            Event::UserEvent(DesktopEvent::LyricsFrame(frame)) => controller.frame(frame),
+            Event::UserEvent(DesktopEvent::LyricsFrame(id, frame)) => controller.frame(id, frame),
             Event::UserEvent(DesktopEvent::Media(update)) => controller.media(update),
-            #[cfg(target_os = "macos")]
-            Event::UserEvent(DesktopEvent::LyricsReady) => controller.redraw(),
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } if controller.owns_window(window_id) => {
-                controller.lyrics_action(desktop::lyrics::WindowAction::Close, target);
+            } => {
+                controller.close_lyrics(window_id, target);
             }
             _ => {}
         }

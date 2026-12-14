@@ -80,6 +80,21 @@ def font():
     builder.save(PUBLIC / "longa.woff2")
 
 
+def installer_artwork():
+    header = Image.new("RGB", (150, 57), "white")
+    mark = icon(44, "black")
+    header.paste(mark, (53, 6), mark)
+    header.save(ASSETS / "installer-header.bmp")
+
+    paper = Image.new("RGB", (1040, 600), "#ebebeb")
+    arrow = ImageDraw.Draw(paper)
+    arrow.line([(480, 224), (558, 224)], fill="#4c4c4c", width=4)
+    arrow.line([(542, 208), (558, 224), (542, 240)], fill="#4c4c4c", width=4)
+    paper.resize((520, 300), Image.Resampling.LANCZOS).save(
+        ASSETS / "installer-dmg.png", optimize=True
+    )
+
+
 def main():
     ASSETS.mkdir(exist_ok=True)
     PUBLIC.mkdir(exist_ok=True)
@@ -103,6 +118,7 @@ def main():
                 legacy_mac_icon(size * scale).save(iconset / f"icon_{size}x{size}{suffix}.png")
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", ASSETS / "Longa.icns"], check=True)
     font()
+    installer_artwork()
 
 
 if __name__ == "__main__":
