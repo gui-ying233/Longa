@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::model::{Preview, SavedPlayback, Settings};
+use crate::model::{Preview, RecentTrack, SavedPlayback, Settings};
 
 pub mod credentials;
 
@@ -23,6 +23,8 @@ struct Playhead {
     revision: u64,
     position_ms: u64,
     preview: Option<Preview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_tracks: Vec<RecentTrack>,
 }
 
 impl Storage {
@@ -76,6 +78,9 @@ impl Storage {
         {
             playback.position_ms = playhead.position_ms;
             playback.preview = playhead.preview;
+            if !playhead.recent_tracks.is_empty() {
+                playback.recent_tracks = playhead.recent_tracks;
+            }
         }
         playback
     }
@@ -89,6 +94,7 @@ impl Storage {
         revision: u64,
         position_ms: u64,
         preview: Option<Preview>,
+        recent_tracks: &[RecentTrack],
     ) -> Result<()> {
         self.save(
             "playhead.json",
@@ -96,6 +102,7 @@ impl Storage {
                 revision,
                 position_ms,
                 preview,
+                recent_tracks: recent_tracks.to_vec(),
             },
         )
     }

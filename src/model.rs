@@ -214,6 +214,12 @@ pub struct Preview {
     pub end_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct RecentTrack {
+    pub kind: MediaKind,
+    pub id: u64,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SavedPlayback {
@@ -224,6 +230,8 @@ pub struct SavedPlayback {
     pub index: Option<usize>,
     pub position_ms: u64,
     pub preview: Option<Preview>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_tracks: Vec<RecentTrack>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]

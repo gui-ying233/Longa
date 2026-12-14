@@ -21,7 +21,7 @@ use crate::{
         Library,
         netease::{MediaUnavailable, Netease, SignInRequired},
     },
-    model::{Media, MediaKind, Mode, Playback, SavedPlayback, Source, Status, Volume},
+    model::{Media, MediaKind, Mode, Playback, RecentTrack, SavedPlayback, Source, Status, Volume},
     network::Interrupted,
     storage::Storage,
 };
@@ -29,6 +29,8 @@ use crate::{
 use self::audio::{Active, OutputRequest, PlaybackRequest};
 use self::cache::AudioCache;
 use self::output::Segment;
+
+const MAX_RECENT_TRACKS: usize = 20;
 
 pub enum Action {
     Play(Source, Arc<Vec<Media>>, usize),
@@ -164,6 +166,7 @@ impl Player {
             heart_seed: None,
             shuffle: Vec::new(),
             history: Vec::new(),
+            skip_recent_in_shuffle: true,
             skip_budget: 0,
             seeded: false,
             last_saved: Instant::now(),
@@ -285,6 +288,7 @@ struct Actor {
     heart_seed: Option<u64>,
     shuffle: Vec<usize>,
     history: Vec<usize>,
+    skip_recent_in_shuffle: bool,
     skip_budget: usize,
     seeded: bool,
     last_saved: Instant,
@@ -388,8 +392,7 @@ impl Actor {
                 self.queue.items = items;
                 self.queue.source = Some(source);
                 self.queue.index = None;
-                self.shuffle.clear();
-                self.history.clear();
+                self.reset_shuffle();
                 self.seeded = false;
                 self.skip_budget = 0;
                 self.select(index, false, true);
@@ -470,6 +473,7 @@ impl Actor {
             Action::Seek(ms) => {
                 ensure!(self.state.track.is_some(), "当前没有曲目");
                 let playing = self.state.status != Status::Paused;
+                self.read_clock();
                 self.drop_audio();
                 self.retry_count = 0;
                 let (start, end) = self.state.playable_bounds();
@@ -570,8 +574,7 @@ impl Actor {
         self.storage
             .change_settings(|settings| settings.mode = mode)?;
         self.state.mode = mode;
-        self.shuffle.clear();
-        self.history.clear();
+        self.reset_shuffle();
         Ok(())
     }
 
@@ -586,6 +589,21 @@ impl Actor {
                     position.position_ms.min(end)
                 };
                 if position.elapsed_ms != self.audio_elapsed {
+                    if self.audio_elapsed == 0
+                        && position.elapsed_ms > 0
+                        && let Some(track) = &self.state.track
+                    {
+                        let track = RecentTrack {
+                            kind: track.kind,
+                            id: track.id,
+                        };
+                        let recent = &mut self.queue.recent_tracks;
+                        if recent.last() != Some(&track) {
+                            recent.retain(|entry| *entry != track);
+                            recent.push(track);
+                            recent.drain(..recent.len().saturating_sub(MAX_RECENT_TRACKS));
+                        }
+                    }
                     self.audio_elapsed = position.elapsed_ms;
                     self.last_audio_progress = Instant::now();
                     if position.elapsed_ms >= 5_000 {
@@ -669,6 +687,7 @@ impl Actor {
     }
 
     fn select(&mut self, index: usize, remember: bool, play: bool) {
+        self.read_clock();
         let pending = self.upcoming.take().filter(|next| {
             (play || next.segment.started())
                 && next.index == index
@@ -799,11 +818,8 @@ impl Actor {
         }
         match self.state.mode {
             Mode::Shuffle => {
-                if self.shuffle.is_empty() {
-                    self.shuffle = (0..self.queue.items.len())
-                        .filter(|candidate| *candidate != index)
-                        .collect();
-                    self.shuffle.shuffle(&mut rand::rng());
+                if self.shuffle.is_empty() && self.queue.items.len() > 1 {
+                    self.refill_shuffle(index);
                 }
                 self.shuffle.last().copied()
             }
@@ -812,6 +828,31 @@ impl Actor {
             }
             _ => (index + 1 < self.queue.items.len()).then_some(index + 1),
         }
+    }
+
+    fn reset_shuffle(&mut self) {
+        self.shuffle.clear();
+        self.history.clear();
+        self.skip_recent_in_shuffle = true;
+    }
+
+    fn refill_shuffle(&mut self, current: usize) {
+        let other_tracks = (0..self.queue.items.len()).filter(|&index| index != current);
+        if std::mem::take(&mut self.skip_recent_in_shuffle) && !self.queue.recent_tracks.is_empty()
+        {
+            let recent: HashSet<_> = self.queue.recent_tracks.iter().copied().collect();
+            self.shuffle.extend(other_tracks.clone().filter(|&index| {
+                let track = &self.queue.items[index];
+                !recent.contains(&RecentTrack {
+                    kind: track.kind,
+                    id: track.id,
+                })
+            }));
+        }
+        if self.shuffle.is_empty() {
+            self.shuffle.extend(other_tracks);
+        }
+        self.shuffle.shuffle(&mut rand::rng());
     }
 
     fn prefetch_next(&mut self) {
@@ -1023,8 +1064,7 @@ impl Actor {
         self.upcoming = None;
         self.heart_seed = None;
         self.seeded = false;
-        self.shuffle.clear();
-        self.history.clear();
+        self.reset_shuffle();
         let mut likes = self.likes.lock().unwrap();
         likes.account = id;
         likes.revision = likes.revision.wrapping_add(1);
@@ -1201,6 +1241,7 @@ impl Actor {
             self.queue.revision,
             self.state.position_ms,
             self.state.preview,
+            &self.queue.recent_tracks,
         ) {
             eprintln!("Longa: {error:#}");
         }
