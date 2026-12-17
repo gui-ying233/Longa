@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     library::netease::Netease,
-    model::{OutputDevice, Preview, Quality},
+    model::{Media, OutputDevice, Preview, Quality},
     network::{Interrupted, MediaDemand, Priority},
 };
 
@@ -46,6 +46,17 @@ impl std::fmt::Display for RestartOutput {
 }
 
 impl std::error::Error for RestartOutput {}
+
+#[derive(Debug)]
+pub struct PreviewSkipped;
+
+impl std::fmt::Display for PreviewSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("这首歌仅提供试听")
+    }
+}
+
+impl std::error::Error for PreviewSkipped {}
 
 pub struct Active {
     id: u64,
@@ -89,9 +100,10 @@ pub struct Position {
 }
 
 pub struct PlaybackRequest {
-    pub song: u64,
+    pub track: Media,
     pub start_ms: u64,
     pub quality: Quality,
+    pub skip_preview: bool,
 }
 
 pub(super) struct OutputRequest {
@@ -243,19 +255,21 @@ async fn prepare(
     client: &Netease,
     directory: PathBuf,
     cache: &AudioCache,
-    song: u64,
-    quality: Quality,
+    request: &PlaybackRequest,
     segment: Arc<Segment>,
 ) -> Result<Prepared> {
-    let key = format!("{song}-{}", quality.level());
+    let key = format!("{}-{}", request.track.id, request.quality.level());
     let generation = cache.generation();
     if let Some(source) = cache.authorized(&key)
         && let Some(file) = cache.open(&key, &source).await
         && generation == cache.generation()
     {
+        if request.skip_preview && source.preview.is_some() {
+            return Err(PreviewSkipped.into());
+        }
         return Ok(cached_audio(file, source));
     }
-    let location = client.media_url(song, quality).await?;
+    let location = client.media_url(&request.track, request.quality).await?;
     let metadata = AudioSource {
         path: location.url.path().to_owned(),
         extension: location.extension,
@@ -263,6 +277,9 @@ async fn prepare(
         length: location.length,
     };
     cache.authorize(&key, generation, &metadata);
+    if request.skip_preview && metadata.preview.is_some() {
+        return Err(PreviewSkipped.into());
+    }
     if let Some(file) = cache.open(&key, &metadata).await
         && generation == cache.generation()
     {
@@ -272,7 +289,7 @@ async fn prepare(
     let (input, stop_download) = stream::open(
         MediaRequest {
             url: location.url,
-            transport: client.transport.clone(),
+            transport: location.transport,
             downloaded: downloaded.clone(),
             cache: cache.clone(),
             key,
@@ -427,7 +444,7 @@ async fn render(
     } = tokio::select! {
         biased;
         _ = signal.cancel.cancelled() => return Ok(()),
-        result = prepare(&client, source.directory.clone(), &source.cache, request.song, request.quality, signal.clone()) => result?,
+        result = prepare(&client, source.directory.clone(), &source.cache, request, signal.clone()) => result?,
     };
     let cached = downloaded.get() == Some(&true);
     let _ = signal.downloaded.set(downloaded);

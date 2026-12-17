@@ -4,7 +4,7 @@ import {
   type Artist, type Bootstrap, type Collection, type Mode, type Playback,
   type PlayerCommand, type Profile, type ResultPage, type Settings, type Source, type Track,
 } from './api'
-import { accountPage, settingsPage } from './settings'
+import { settingsPage } from './settings'
 import { shortcutFor } from './shortcuts'
 import { lyricsView, prefetchLyrics, rememberLyrics } from './lyrics'
 import { button, cover, el, errorText, glyph, iconButton, link, listCovers, message, page, prefetchArtwork, time, type Glyph } from './ui'
@@ -531,13 +531,11 @@ function render(): void {
     content = libraryIndex()
   } else if (route === '/search') {
     content = searchPage(scope.signal)
-  } else if (route === '/settings' || route.startsWith('/settings/')) {
+  } else if (route === '/settings' || route.startsWith('/settings/') || route === '/account') {
     content = settingsPage({
       settings, version, profile: playback.profile, signal: scope.signal,
-      update: applySettings,
+      update: applySettings, updateProfile: applyAccount,
     }, route)
-  } else if (route === '/account') {
-    content = accountPage({ profile: playback.profile, signal: scope.signal, update: applyAccount })
   } else if (route === '/fm') {
     content = fmPage()
   } else {

@@ -1,6 +1,6 @@
 import { api, ApiError, moveToPort, type DesktopStatus, type OutputDevice, type Profile, type QrState, type Settings } from './api'
-import { shortcutsPage } from './shortcuts'
-import { button, el, errorText, glyph, link, message, page } from './ui'
+import { shortcutSettings } from './shortcuts'
+import { button, el, errorText, link, message, page } from './ui'
 
 interface PreferencesContext {
   settings: Settings
@@ -8,50 +8,41 @@ interface PreferencesContext {
   profile: Profile | null
   signal: AbortSignal
   update(next: Settings): void
+  updateProfile(next: Profile | null): void
 }
 
-const sections = [
-  ['/account', '账户'],
-  ['/settings/playback', '播放与外观'],
-  ['/settings/shortcuts', '快捷键'],
-  ['/settings/desktop', '桌面'],
-  ['/settings/network', '网络与端口'],
-  ['/settings/app', '应用'],
-] as const
-
-const backToSettings = { href: '/settings', text: '设置' }
+const sections: readonly [string, string, (pane: HTMLElement, context: PreferencesContext) => void][] = [
+  ['/settings', '通用', generalSettings],
+  ['/settings/playback', '播放', playbackSettings],
+  ['/account', '账户', accountSettings],
+  ['/settings/shortcuts', '快捷键', (pane, context) => shortcutSettings(pane, context.settings, context.signal, context.update)],
+  ['/settings/network', '网络', networkSettings],
+  ['/settings/app', '应用', appSettings],
+]
 
 export function settingsPage(context: PreferencesContext, route: string): HTMLElement {
-  switch (route) {
-    case '/settings/playback': return appearancePage(context)
-    case '/settings/shortcuts': return shortcutsPage(context.settings, context.signal, context.update)
-    case '/settings/desktop': return desktopPage(context)
-    case '/settings/network': return networkPage(context)
-    case '/settings/app': return appPage(context)
-  }
-
-  const pane = page('设置')
-  const nav = el('nav')
-  nav.setAttribute('aria-label', '设置分类')
-  const list = el('ul', 'index')
+  const [active, heading, render] = sections.find(([href]) => href === route) ?? sections[0]!
+  const layout = el('div', 'page settings-layout')
+  const nav = el('nav', 'settings-nav')
+  nav.setAttribute('aria-label', '设置')
+  const list = el('ul')
   for (const [href, title] of sections) {
     const item = el('li')
-    const action = link(href, '')
-    action.append(el('span', '', title), glyph('forward'))
+    const action = link(href, title)
+    if (href === active) action.setAttribute('aria-current', 'page')
     item.append(action)
     list.append(item)
   }
-  nav.append(list)
-  pane.append(nav)
-  return pane
+  nav.append(el('p', '', '设置'), list)
+  const pane = page(heading)
+  render(pane, context)
+  layout.append(nav, pane)
+  return layout
 }
 
-function appearancePage(context: PreferencesContext): HTMLElement {
-  const pane = page('播放与外观', backToSettings)
+function playbackSettings(pane: HTMLElement, context: PreferencesContext): void {
   const form = el('form')
-  const theme = choice('外观', 'theme', [
-    ['system', '跟随系统'], ['light', '浅色'], ['dark', '深色'],
-  ], context.settings.theme)
+  const audio = section('音频')
   const quality = choice('音质', 'quality', [
     ['standard', '标准'], ['high', '高品质'], ['lossless', '无损'],
   ], context.settings.quality)
@@ -78,24 +69,28 @@ function appearancePage(context: PreferencesContext): HTMLElement {
   }
   refresh.addEventListener('click', refreshDevices)
   window.addEventListener('focus', refreshDevices, { signal: context.signal })
-  form.append(theme, quality, output, refresh, devicesStatus)
-  savePreferences(form, context, () => ({
-    theme: value(form, 'theme'), quality: value(form, 'quality'), output_device: value(form, 'output_device'),
+  const skip = section('自动跳过')
+  const unavailable = preferenceToggle('无法播放的曲目', context.settings.skip_unavailable)
+  const previews = preferenceToggle('仅可试听的曲目', context.settings.skip_previews)
+  skip.append(unavailable.label, previews.label)
+  audio.append(quality, output, refresh, devicesStatus)
+  form.append(audio, skip)
+  savePreferences(form, context, '保存设置', () => ({
+    quality: value(form, 'quality'), output_device: value(form, 'output_device'),
+    skip_unavailable: unavailable.input.checked, skip_previews: previews.input.checked,
   }))
   pane.append(form)
   refreshDevices()
-  return pane
 }
 
-function networkPage(context: PreferencesContext): HTMLElement {
-  const pane = page('网络与端口', backToSettings)
+function networkSettings(pane: HTMLElement, context: PreferencesContext): void {
   const network = section('代理')
   const form = el('form')
   form.autocomplete = 'off'
   const proxy = choice('连接方式', 'proxy', [
     ['off', '关闭'], ['system', '系统代理'], ['custom', '指定代理'],
   ], context.settings.proxy.mode)
-  const custom = el('div')
+  const custom = el('div', 'proxy-fields')
   const address = field('代理地址', 'address', context.settings.proxy.address)
   address.input.placeholder = 'http://127.0.0.1:7890'
   address.input.autocapitalize = 'off'
@@ -103,18 +98,30 @@ function networkPage(context: PreferencesContext): HTMLElement {
   const username = field('用户名', 'username', context.settings.proxy.username)
   const password = field('密码', 'proxy-password', '', 'password')
   password.input.autocomplete = 'new-password'
+  const onDemand = preferenceToggle('按需代理', context.settings.proxy.on_demand)
+  const routing = el('p', 'settings-hint', '仅在歌曲受地区限制时，使用代理重试这首歌。')
+  routing.id = 'proxy-routing'
+  onDemand.input.setAttribute('aria-describedby', routing.id)
   custom.append(address.label, username.label, password.label)
-  custom.hidden = context.settings.proxy.mode !== 'custom'
-  proxy.addEventListener('change', () => { custom.hidden = value(form, 'proxy') !== 'custom' })
-  form.append(proxy, custom)
-  savePreferences(form, context, () => ({
-    proxy: { mode: value(form, 'proxy'), address: address.input.value, username: username.input.value },
+  const updateProxyFields = () => {
+    custom.hidden = value(form, 'proxy') !== 'custom'
+    onDemand.input.disabled = value(form, 'proxy') === 'off'
+  }
+  proxy.addEventListener('change', updateProxyFields)
+  form.append(proxy, custom, onDemand.label, routing)
+  updateProxyFields()
+  savePreferences(form, context, '保存代理设置', () => ({
+    proxy: {
+      mode: value(form, 'proxy'), address: address.input.value, username: username.input.value,
+      on_demand: onDemand.input.checked,
+    },
     proxy_password: password.input.value || undefined,
   }), () => { password.input.value = '' })
   network.append(form)
 
-  const local = section('本地地址')
+  const access = section('访问 WebUI')
   const portForm = el('form')
+  const portRow = el('div', 'settings-field-action')
   const port = field('优先端口', 'port', String(context.settings.port), 'number')
   port.input.min = '1'
   port.input.max = '65535'
@@ -123,8 +130,8 @@ function networkPage(context: PreferencesContext): HTMLElement {
   const change = button('更改端口')
   change.type = 'submit'
   const portState = message()
-  portForm.append(port.label, change, portState)
-  local.append(portForm)
+  portRow.append(port.label, change)
+  portForm.append(portRow, portState)
   portForm.addEventListener('submit', event => {
     event.preventDefault()
     const preferred = port.input.valueAsNumber
@@ -135,7 +142,6 @@ function networkPage(context: PreferencesContext): HTMLElement {
       return moveToPort(result.port) ? null : '当前使用端口 ' + result.port
     })
   })
-  const reverse = section('反向代理')
   const reverseForm = el('form')
   const allowed = el('label', 'field')
   const origins = el('textarea')
@@ -146,21 +152,23 @@ function networkPage(context: PreferencesContext): HTMLElement {
   origins.value = context.settings.http_origins.join('\n')
   allowed.append(el('span', '', '允许的 HTTP 地址，每行一个'), origins)
   reverseForm.append(allowed)
-  savePreferences(reverseForm, context, () => ({
+  savePreferences(reverseForm, context, '保存访问地址', () => ({
     http_origins: origins.value.split('\n').map(value => value.trim()).filter(Boolean),
   }), () => { origins.value = context.settings.http_origins.join('\n') })
-  reverse.append(el('p', 'muted', 'HTTPS 反向代理可以直接访问。'), reverseForm)
-  pane.append(network, local, reverse)
-  return pane
+  access.append(portForm, el('h3', 'settings-subheading', '反向代理'),
+    el('p', 'settings-hint', 'HTTPS 反向代理可以直接访问。'), reverseForm)
+  pane.append(network, access)
 }
 
 function savePreferences(
-  form: HTMLFormElement, context: PreferencesContext, body: () => object, after?: () => void,
+  form: HTMLFormElement, context: PreferencesContext, title: string, body: () => object, after?: () => void,
 ): void {
-  const save = button('保存设置')
+  const save = button(title)
   save.type = 'submit'
   const status = message()
-  form.append(save, status)
+  const actions = el('div', 'settings-actions')
+  actions.append(save, status)
+  form.append(actions)
   form.addEventListener('submit', event => {
     event.preventDefault()
     void busy(save, status, '正在保存…', async () => {
@@ -173,14 +181,21 @@ function savePreferences(
   })
 }
 
-function desktopPage(context: PreferencesContext): HTMLElement {
-  const pane = page('桌面', backToSettings)
-  const lyrics = desktopToggle('桌面歌词', context.settings.desktop_lyrics)
-  const startup = desktopToggle('开机自启', false)
-  const openWeb = desktopToggle('启动后打开 WebUI', context.settings.open_web_on_start)
+function generalSettings(pane: HTMLElement, context: PreferencesContext): void {
+  const display = section('显示')
+  const theme = choice('主题', 'theme', [
+    ['system', '跟随系统'], ['light', '浅色'], ['dark', '深色'],
+  ], context.settings.theme)
+  const launch = section('启动')
+  const lyrics = preferenceToggle('桌面歌词', context.settings.desktop_lyrics)
+  const startup = preferenceToggle('开机自启', false)
+  const openWeb = preferenceToggle('启动后打开 WebUI', context.settings.open_web_on_start)
+  const displayState = message()
   const startupState = message()
-  const errorState = message()
-  pane.append(lyrics.label, startup.label, openWeb.label, startupState, errorState)
+  const startupHint = message()
+  display.append(theme, lyrics.label, displayState)
+  launch.append(startup.label, startupHint, openWeb.label, startupState)
+  pane.append(display, launch)
   let current: DesktopStatus | undefined
   lyrics.input.disabled = true
   startup.input.disabled = true
@@ -191,38 +206,50 @@ function desktopPage(context: PreferencesContext): HTMLElement {
     startup.input.checked = status.auto_start === 'on' || status.auto_start === 'requires_approval'
     lyrics.input.disabled = false
     startup.input.disabled = status.auto_start === 'unavailable'
-    startupState.textContent = status.auto_start === 'requires_approval'
+    startupHint.textContent = status.auto_start === 'requires_approval'
       ? '在系统设置的「登录项」允许 Longa' : status.auto_start === 'unavailable'
         ? '从安装的 Longa 启动后可以设置自启' : ''
     context.settings = { ...context.settings, desktop_lyrics: status.desktop_lyrics }
     context.update(context.settings)
   }
-  function listen(setting: 'lyrics' | 'startup', input: HTMLInputElement): void {
+  function listen(setting: 'lyrics' | 'startup', input: HTMLInputElement, status: HTMLElement): void {
     input.addEventListener('change', () => {
       const enabled = input.checked
       lyrics.input.disabled = true
       startup.input.disabled = true
-      errorState.textContent = ''
+      status.textContent = ''
       void api<DesktopStatus>('/settings/desktop', { setting, enabled }, context.signal).then(render, error => {
         if (context.signal.aborted) return
         if (current) render(current)
-        errorState.textContent = errorText(error)
+        status.textContent = errorText(error)
       })
     })
   }
-  listen('lyrics', lyrics.input)
-  listen('startup', startup.input)
-  openWeb.input.addEventListener('change', () => {
-    openWeb.input.disabled = true
-    errorState.textContent = ''
-    void api<Settings>('/settings', { open_web_on_start: openWeb.input.checked }, context.signal).then(next => {
+  listen('lyrics', lyrics.input, displayState)
+  listen('startup', startup.input, startupState)
+  function saveGeneral(body: object, status: HTMLElement, restore: () => void): void {
+    theme.disabled = openWeb.input.disabled = true
+    status.textContent = ''
+    void api<Settings>('/settings', body, context.signal).then(next => {
       context.settings = next
       context.update(next)
     }, error => {
       if (context.signal.aborted) return
+      restore()
+      status.textContent = errorText(error)
+    }).finally(() => { theme.disabled = openWeb.input.disabled = false })
+  }
+  theme.addEventListener('change', event => {
+    if (!(event.target instanceof HTMLInputElement)) return
+    saveGeneral({ theme: event.target.value }, displayState, () => {
+      const radio = theme.querySelector<HTMLInputElement>(`input[value="${context.settings.theme}"]`)
+      if (radio) radio.checked = true
+    })
+  })
+  openWeb.input.addEventListener('change', () => {
+    saveGeneral({ open_web_on_start: openWeb.input.checked }, startupState, () => {
       openWeb.input.checked = context.settings.open_web_on_start
-      errorState.textContent = errorText(error)
-    }).finally(() => { openWeb.input.disabled = false })
+    })
   })
   window.addEventListener('longa:desktop-lyrics', event => {
     if (!(event instanceof CustomEvent) || typeof event.detail !== 'boolean') return
@@ -231,15 +258,14 @@ function desktopPage(context: PreferencesContext): HTMLElement {
   }, { signal: context.signal })
   const refresh = () => {
     void api<DesktopStatus>('/settings/desktop', undefined, context.signal).then(render, error => {
-      if (!context.signal.aborted) errorState.textContent = errorText(error)
+      if (!context.signal.aborted) startupState.textContent = errorText(error)
     })
   }
   window.addEventListener('focus', refresh, { signal: context.signal })
   refresh()
-  return pane
 }
 
-function desktopToggle(text: string, checked: boolean): { label: HTMLLabelElement; input: HTMLInputElement } {
+function preferenceToggle(text: string, checked: boolean): { label: HTMLLabelElement; input: HTMLInputElement } {
   const label = el('label', 'preference-toggle')
   const input = el('input')
   input.type = 'checkbox'
@@ -253,16 +279,15 @@ type UpdateProgress =
   | { status: 'updated'; version: string }
   | { status: 'failed'; error: string }
 
-function appPage(context: PreferencesContext): HTMLElement {
-  const pane = page('应用', backToSettings)
+function appSettings(pane: HTMLElement, context: PreferencesContext): void {
   const updates = section('更新')
-  const version = el('p', 'muted', '当前版本 ' + context.version)
+  const version = el('span', 'muted', '当前版本 ' + context.version)
   const check = button('检查更新', 'text-button')
   const checkState = message()
   const downloads = el('div')
-  const checkActions = el('div', 'action-line')
-  checkActions.append(check)
-  updates.append(version, checkActions, checkState, downloads)
+  const checkActions = el('div', 'settings-line')
+  checkActions.append(version, check)
+  updates.append(checkActions, checkState, downloads)
   let checkingProgress = false
   function updateFailed(error: string): void {
     checkState.textContent = error
@@ -334,7 +359,7 @@ function appPage(context: PreferencesContext): HTMLElement {
   const reset = button('恢复默认设置', 'text-button')
   const quit = button('退出 Longa', 'text-button')
   const status = message()
-  const actions = el('div', 'action-line')
+  const actions = el('div', 'settings-actions')
   actions.append(restart, reset, quit)
   service.append(actions, status)
   restart.addEventListener('click', () => {
@@ -360,17 +385,9 @@ function appPage(context: PreferencesContext): HTMLElement {
     })
   })
   pane.append(updates, service)
-  return pane
 }
 
-interface AccountContext {
-  profile: Profile | null
-  signal: AbortSignal
-  update(next: Profile | null): void
-}
-
-export function accountPage(context: AccountContext): HTMLElement {
-  const pane = page('账户', { href: '/settings', text: '设置' })
+function accountSettings(pane: HTMLElement, context: PreferencesContext): void {
   const body = el('div')
   pane.append(body)
   render(context.profile)
@@ -378,20 +395,22 @@ export function accountPage(context: AccountContext): HTMLElement {
   function render(profile: Profile | null): void {
     body.replaceChildren()
     if (profile) {
-      const name = el('p', '', profile.name)
+      const account = section('网易云音乐')
+      const name = el('span', '', profile.name)
       const logout = button('退出登录')
       const status = message()
       logout.addEventListener('click', () => {
         void busy(logout, status, '正在退出登录…', async () => {
           await api('/account/logout', {}, context.signal)
-          context.update(null)
+          context.updateProfile(null)
           render(null)
           return ''
         })
       })
-      const actions = el('div', 'action-line')
-      actions.append(logout)
-      body.append(name, actions, status)
+      const actions = el('div', 'settings-line')
+      actions.append(name, logout)
+      account.append(actions, status)
+      body.append(account)
       return
     }
 
@@ -429,7 +448,7 @@ export function accountPage(context: AccountContext): HTMLElement {
         case 'confirmed':
           void api<{ profile: Profile }>('/account', undefined, context.signal).then(result => {
             if (own === requestId) {
-              context.update(result.profile)
+              context.updateProfile(result.profile)
               render(result.profile)
             }
           }, error => { if (!context.signal.aborted) scanStatus.textContent = errorText(error) })
@@ -447,7 +466,7 @@ export function accountPage(context: AccountContext): HTMLElement {
       }
     }
 
-    const cookie = section('使用 Cookie 登录')
+    const cookie = section('Cookie 登录')
     const form = el('form')
     form.autocomplete = 'off'
     const fieldValue = field('网易云音乐 Cookie', 'cookie', '', 'password')
@@ -465,7 +484,7 @@ export function accountPage(context: AccountContext): HTMLElement {
       void busy(submit, state, '正在验证…', async () => {
         const result = await api<{ profile: Profile }>('/account/cookie', { cookie: value }, context.signal)
         requestId++
-        context.update(result.profile)
+        context.updateProfile(result.profile)
         render(result.profile)
         return ''
       })
@@ -473,7 +492,6 @@ export function accountPage(context: AccountContext): HTMLElement {
     cookie.append(form)
     body.append(scan, cookie)
   }
-  return pane
 }
 
 function section(title: string): HTMLElement {

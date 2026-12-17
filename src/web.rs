@@ -1057,6 +1057,8 @@ struct Preferences {
     quality: Option<Quality>,
     output_device: Option<String>,
     open_web_on_start: Option<bool>,
+    skip_unavailable: Option<bool>,
+    skip_previews: Option<bool>,
     http_origins: Option<Vec<String>>,
     proxy: Option<ProxySettings>,
     proxy_password: Option<String>,
@@ -1105,7 +1107,9 @@ async fn settings(
             data.proxy_password
                 .filter(|value| !value.is_empty())
                 .or_else(|| {
-                    (proxy == current.proxy)
+                    (proxy.mode == current.proxy.mode
+                        && proxy.address == current.proxy.address
+                        && proxy.username == current.proxy.username)
                         .then(|| old_secret.clone())
                         .flatten()
                 })
@@ -1128,6 +1132,12 @@ async fn settings(
         }
         if let Some(enabled) = data.open_web_on_start {
             settings.open_web_on_start = enabled;
+        }
+        if let Some(enabled) = data.skip_unavailable {
+            settings.skip_unavailable = enabled;
+        }
+        if let Some(enabled) = data.skip_previews {
+            settings.skip_previews = enabled;
         }
         if let Some(origins) = http_origins {
             settings.http_origins = origins;

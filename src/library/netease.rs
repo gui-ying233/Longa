@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::{
     model::{Artist, Collection, Lyric, Media, MediaKind, Preview, Quality, Source},
-    network::{Interrupted, Transport, retryable_status},
+    network::{Interrupted, NoSystemProxy, Transport, retryable_status},
     storage::credentials,
 };
 
@@ -127,17 +127,24 @@ pub enum SearchItems {
 
 pub struct StreamLocation {
     pub url: Url,
+    pub transport: Transport,
     pub extension: Option<String>,
     pub preview: Option<Preview>,
     pub length: Option<u64>,
 }
 
 #[derive(Debug)]
-pub struct MediaUnavailable;
+pub enum MediaUnavailable {
+    NoSource,
+    Region,
+}
 
 impl std::fmt::Display for MediaUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("暂无可播音源")
+        f.write_str(match self {
+            Self::NoSource => "暂无可播音源",
+            Self::Region => "这首歌在当前地区不可播放",
+        })
     }
 }
 
@@ -710,10 +717,18 @@ impl Netease {
                     cookie,
                 )
                 .await?;
+            let restricted: HashSet<_> = rows(&body["privileges"])
+                .iter()
+                .filter(|privilege| privilege["toast"].as_bool() == Some(true))
+                .filter_map(|privilege| number(&privilege["id"]))
+                .collect();
             let by_id: std::collections::HashMap<_, _> = rows(&body["songs"])
                 .iter()
                 .filter_map(song)
-                .map(|media| (media.id, media))
+                .map(|mut media| {
+                    media.region_restricted |= restricted.contains(&media.id);
+                    (media.id, media)
+                })
                 .collect();
             Ok::<Vec<Media>, anyhow::Error>(
                 batch
@@ -822,26 +837,78 @@ impl Netease {
         Ok(lines)
     }
 
-    pub async fn media_url(&self, id: u64, quality: Quality) -> Result<StreamLocation> {
+    pub async fn media_url(&self, track: &Media, quality: Quality) -> Result<StreamLocation> {
         let user = self.session();
         let cookie = user.as_ref().map(|user| user.cookie.as_str());
+        let result = self.lookup_media_url(track.id, quality, cookie).await;
+        let restricted = match result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<MediaUnavailable>())
+        {
+            Some(MediaUnavailable::Region) => true,
+            Some(MediaUnavailable::NoSource) => track.region_restricted,
+            None => false,
+        };
+        if !restricted || track.kind != MediaKind::Song {
+            return result;
+        }
+        let Some(transport) = self.transport.for_region_retry() else {
+            return Err(MediaUnavailable::Region.into());
+        };
+        let proxy = Self {
+            transport,
+            inner: self.inner.clone(),
+        };
+        proxy
+            .lookup_media_url(track.id, quality, cookie)
+            .await
+            .map_err(|error| {
+                if error.is::<NoSystemProxy>() {
+                    error.context(MediaUnavailable::Region)
+                } else {
+                    error
+                }
+            })
+    }
+
+    async fn lookup_media_url(
+        &self,
+        id: u64,
+        quality: Quality,
+        cookie: Option<&str>,
+    ) -> Result<StreamLocation> {
         let levels = [
             Some(quality),
             (quality != Quality::Standard).then_some(Quality::Standard),
         ];
         let mut preview = None;
         for quality in levels.into_iter().flatten() {
-            let response = self.call(Protocol::APP, "/api/song/enhance/player/url/v1",
+            let response = self.request(Protocol::APP, "/api/song/enhance/player/url/v1",
                 json!({"ids": format!("[{id}]"), "level": quality.level(), "encodeType": "flac"}),
                 cookie).await;
             let body = match response {
-                Ok(body) => body,
+                Ok((body, _)) => body,
                 Err(_) if preview.is_some() => break,
                 Err(error) => return Err(error),
             };
+            if restricted_region(&body) {
+                return Err(MediaUnavailable::Region.into());
+            }
+            if let Some(code) = response_code(&body)
+                && let Err(error) = check_response_code(code)
+            {
+                if preview.is_some() {
+                    break;
+                }
+                return Err(error);
+            }
             let Some(item) = rows(&body["data"]).first() else {
                 continue;
             };
+            if restricted_region(item) {
+                return Err(MediaUnavailable::Region.into());
+            }
             let Some(url) = text(&item["url"]) else {
                 continue;
             };
@@ -859,6 +926,7 @@ impl Netease {
             };
             let location = StreamLocation {
                 url: Url::parse(url).context("网易云返回了无效的音源地址")?,
+                transport: self.transport.clone(),
                 extension: text(&item["type"]).map(str::to_owned),
                 preview: excerpt,
                 length: if excerpt.is_none() {
@@ -872,7 +940,7 @@ impl Netease {
             }
             preview.get_or_insert(location);
         }
-        preview.ok_or_else(|| MediaUnavailable.into())
+        preview.ok_or_else(|| MediaUnavailable::NoSource.into())
     }
 
     async fn call(
@@ -977,6 +1045,35 @@ impl Netease {
         let body = serde_json::from_slice(&bytes).context("网易云返回了无法读取的响应")?;
         Ok((body, cookies))
     }
+}
+
+fn restricted_region(body: &Value) -> bool {
+    body["privilege"]["toast"].as_bool() == Some(true)
+        || ["message", "msg"].iter().any(|&key| {
+            text(&body[key]).is_some_and(|message| {
+                let message = message.to_ascii_lowercase();
+                [
+                    "所在的地区",
+                    "所在地区",
+                    "当前地区",
+                    "your region",
+                    "your country",
+                ]
+                .iter()
+                .any(|region| message.contains(region))
+                    && [
+                        "无法播放",
+                        "不可播放",
+                        "不能播放",
+                        "无法使用",
+                        "不可用",
+                        "not available",
+                        "unavailable",
+                    ]
+                    .iter()
+                    .any(|restriction| message.contains(restriction))
+            })
+        })
 }
 
 fn response_code(body: &Value) -> Option<i64> {
@@ -1194,6 +1291,7 @@ fn song(song: &Value) -> Option<Media> {
             .or_else(|| number(&song["duration"]))
             .unwrap_or_default(),
         cover: cover(album).or_else(|| cover(song)),
+        region_restricted: song["privilege"]["toast"].as_bool() == Some(true),
     })
 }
 
@@ -1227,6 +1325,7 @@ fn episode(value: &Value) -> Option<Media> {
             .or_else(|| number(&main["duration"]))
             .unwrap_or_default(),
         cover: cover(value).or_else(|| cover(&value["radio"])),
+        region_restricted: false,
     })
 }
 

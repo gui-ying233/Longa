@@ -1,5 +1,5 @@
 import { api, type DesktopStatus, type Settings, type Shortcut, type ShortcutAction, type ShortcutScope, type Shortcuts } from './api'
-import { button, el, errorText, message, page } from './ui'
+import { button, el, errorText, message } from './ui'
 
 const groups: readonly [string, readonly [ShortcutAction, string][]][] = [
   ['播放控制', [['toggle', '播放／暂停'], ['previous', '上一首'], ['next', '下一首']]],
@@ -39,8 +39,7 @@ export function shortcutFor(event: KeyboardEvent, bindings: Shortcuts): Shortcut
     && item.ctrl === chord.ctrl && item.alt === chord.alt && item.shift === chord.shift && item.meta === chord.meta)
 }
 
-export function shortcutsPage(settings: Settings, signal: AbortSignal, update: (next: Settings) => void): HTMLElement {
-  const pane = page('快捷键', { href: '/settings', text: '设置' })
+export function shortcutSettings(pane: HTMLElement, settings: Settings, signal: AbortSignal, update: (next: Settings) => void): void {
   const draft: Shortcuts = { ...settings.shortcuts }
   const status = message()
   for (const [name, actions] of groups) {
@@ -51,7 +50,9 @@ export function shortcutsPage(settings: Settings, signal: AbortSignal, update: (
     pane.append(section)
   }
   const save = button('保存快捷键')
-  pane.append(save, status)
+  const actions = el('div', 'settings-actions')
+  actions.append(save, status)
+  pane.append(actions)
   save.addEventListener('click', () => {
     save.disabled = true
     status.textContent = ''
@@ -65,8 +66,6 @@ export function shortcutsPage(settings: Settings, signal: AbortSignal, update: (
   void api<DesktopStatus>('/settings/desktop', undefined, signal).then(result => {
     if (!signal.aborted && result.shortcut_error && !status.textContent) status.textContent = result.shortcut_error
   }, () => undefined)
-  return pane
-
   function shortcutRow(action: ShortcutAction, text: string): HTMLLIElement {
     const row = el('li', 'shortcut-row')
     const heading = el('span', 'shortcut-name', text)
@@ -85,7 +84,7 @@ export function shortcutsPage(settings: Settings, signal: AbortSignal, update: (
       record.textContent = recording ? '按下组合键' : description
       record.setAttribute('aria-label', text + '快捷键，' + record.textContent)
       record.setAttribute('aria-pressed', String(recording))
-      clear.disabled = !chord
+      scope.hidden = clear.hidden = !chord
     }
 
     for (const [value, caption] of [['global', '全局'], ['web', '仅 WebUI']] as const) {
@@ -136,6 +135,7 @@ export function shortcutsPage(settings: Settings, signal: AbortSignal, update: (
       recording = false
       status.textContent = ''
       display()
+      record.focus()
     })
     display()
     row.append(heading, record, scope, clear)

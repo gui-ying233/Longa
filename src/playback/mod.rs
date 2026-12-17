@@ -31,6 +31,7 @@ use self::cache::AudioCache;
 use self::output::Segment;
 
 const MAX_RECENT_TRACKS: usize = 20;
+const MAX_CONSECUTIVE_FEED_SKIPS: usize = 16;
 
 pub enum Action {
     Play(Source, Arc<Vec<Media>>, usize),
@@ -167,7 +168,9 @@ impl Player {
             shuffle: Vec::new(),
             history: Vec::new(),
             skip_recent_in_shuffle: true,
-            skip_budget: 0,
+            skipped: HashSet::new(),
+            queued_selection: false,
+            skip_previews: preferences.skip_previews,
             seeded: false,
             last_saved: Instant::now(),
             retry_at: None,
@@ -289,7 +292,9 @@ struct Actor {
     shuffle: Vec<usize>,
     history: Vec<usize>,
     skip_recent_in_shuffle: bool,
-    skip_budget: usize,
+    skipped: HashSet<usize>,
+    queued_selection: bool,
+    skip_previews: bool,
     seeded: bool,
     last_saved: Instant,
     retry_at: Option<Instant>,
@@ -394,7 +399,7 @@ impl Actor {
                 self.queue.index = None;
                 self.reset_shuffle();
                 self.seeded = false;
-                self.skip_budget = 0;
+                self.skipped.clear();
                 self.select(index, false, true);
             }
             Action::SetPlaying(playing) => {
@@ -440,15 +445,18 @@ impl Actor {
                     if end > 0 && self.state.position_ms >= end {
                         self.state.position_ms = start;
                     }
+                    self.skipped.clear();
+                    self.queued_selection = false;
                     self.retry_count = 0;
                     self.start();
                 }
             }
             Action::Next => {
-                self.skip_budget = 0;
+                self.skipped.clear();
                 self.advance(false);
             }
             Action::Previous => {
+                self.skipped.clear();
                 if self.state.mode == Mode::Shuffle
                     && let Some(index) = self.history.pop()
                 {
@@ -498,6 +506,7 @@ impl Actor {
                 }
             }
             Action::CycleMode => {
+                self.skipped.clear();
                 let next = self.state.mode.next();
                 self.set_mode(next)?;
                 self.state.error = None;
@@ -520,6 +529,10 @@ impl Actor {
             }
             Action::Settings { reconnect, restart } => {
                 let preferences = self.storage.settings();
+                if self.skip_previews != preferences.skip_previews {
+                    self.settle_handoff(true);
+                    self.skip_previews = preferences.skip_previews;
+                }
                 let was_active = self.state.status != Status::Paused;
                 self.read_clock();
                 self.state.mode = preferences.mode;
@@ -529,6 +542,7 @@ impl Actor {
                     self.cancel_feed();
                 }
                 if reconnect || restart {
+                    self.audio_cache.reset_access();
                     self.drop_audio();
                     self.upcoming = None;
                     self.retry_count = 0;
@@ -589,6 +603,7 @@ impl Actor {
                     position.position_ms.min(end)
                 };
                 if position.elapsed_ms != self.audio_elapsed {
+                    self.skipped.clear();
                     if self.audio_elapsed == 0
                         && position.elapsed_ms > 0
                         && let Some(track) = &self.state.track
@@ -643,9 +658,10 @@ impl Actor {
                 device: preferences.output_device.map(|device| device.id),
             },
             PlaybackRequest {
-                song: track.id,
+                track: track.clone(),
                 start_ms: self.state.position_ms,
                 quality: preferences.quality,
+                skip_preview: self.queued_selection && self.skip_previews,
             },
             self.netease.clone(),
             self.directory.clone(),
@@ -686,7 +702,7 @@ impl Actor {
         self.save();
     }
 
-    fn select(&mut self, index: usize, remember: bool, play: bool) {
+    fn select(&mut self, index: usize, queued: bool, play: bool) {
         self.read_clock();
         let pending = self.upcoming.take().filter(|next| {
             (play || next.segment.started())
@@ -709,13 +725,17 @@ impl Actor {
             self.drop_audio();
         }
         self.retry_count = 0;
-        if remember
+        if queued
             && self.state.mode == Mode::Shuffle
-            && let Some(previous) = self.queue.index.filter(|previous| *previous != index)
+            && let Some(previous) = self
+                .queue
+                .index
+                .filter(|previous| *previous != index && !self.skipped.contains(previous))
         {
             self.history.push(previous);
         }
         self.queue.index = Some(index);
+        self.queued_selection = queued;
         self.state.track = self.queue.items.get(index).cloned();
         self.state.position_ms = 0;
         self.state.preview = None;
@@ -776,24 +796,26 @@ impl Actor {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    fn advance(&mut self, natural: bool) {
+    fn advance(&mut self, natural: bool) -> bool {
         if self.queue.index.is_none() {
-            return;
+            return false;
         }
         if let Some(next) = self.next_index(natural) {
-            if natural && self.audio.is_some() {
+            if natural || !self.skipped.is_empty() {
                 self.stage(next);
             }
             if self.feed_source().is_none() && self.state.mode == Mode::Shuffle {
                 self.shuffle.pop();
             }
             self.select(next, true, true);
+            return true;
         } else if let Some(source) = self.feed_source() {
             self.drop_audio();
             self.waiting_for_feed = true;
             self.state.status = Status::Buffering;
             self.state.error = None;
             self.fetch_feed(source);
+            return true;
         } else if natural {
             self.drop_audio();
             self.state.status = Status::Paused;
@@ -804,17 +826,20 @@ impl Actor {
             }
             self.save();
         }
+        false
     }
 
     fn next_index(&mut self, natural: bool) -> Option<usize> {
         let index = self.queue.index?;
+        let count = self.queue.items.len();
+        let available = |candidate: &usize| !self.skipped.contains(candidate);
         if natural && self.state.mode == Mode::RepeatOne {
             return Some(index);
         }
         if let Some(source) = self.feed_source() {
-            return (self.queue.source.as_ref() == Some(&source)
-                && index + 1 < self.queue.items.len())
-            .then_some(index + 1);
+            return (self.queue.source.as_ref() == Some(&source))
+                .then(|| (index + 1..count).find(available))
+                .flatten();
         }
         match self.state.mode {
             Mode::Shuffle => {
@@ -823,10 +848,8 @@ impl Actor {
                 }
                 self.shuffle.last().copied()
             }
-            Mode::RepeatAll if !self.queue.items.is_empty() => {
-                Some((index + 1) % self.queue.items.len())
-            }
-            _ => (index + 1 < self.queue.items.len()).then_some(index + 1),
+            Mode::RepeatAll => (index + 1..count).chain(0..=index).find(available),
+            _ => (index + 1..count).find(available),
         }
     }
 
@@ -837,7 +860,8 @@ impl Actor {
     }
 
     fn refill_shuffle(&mut self, current: usize) {
-        let other_tracks = (0..self.queue.items.len()).filter(|&index| index != current);
+        let other_tracks = (0..self.queue.items.len())
+            .filter(|&index| index != current && !self.skipped.contains(&index));
         if std::mem::take(&mut self.skip_recent_in_shuffle) && !self.queue.recent_tracks.is_empty()
         {
             let recent: HashSet<_> = self.queue.recent_tracks.iter().copied().collect();
@@ -880,9 +904,10 @@ impl Actor {
         }
         let song = track.id;
         let Some(segment) = audio.stage(PlaybackRequest {
-            song,
+            track: track.clone(),
             start_ms: 0,
             quality: self.storage.settings().quality,
+            skip_preview: self.skip_previews,
         }) else {
             return;
         };
@@ -909,7 +934,6 @@ impl Actor {
             if self.feed_source().is_none() && self.state.mode == Mode::Shuffle {
                 self.shuffle.pop();
             }
-            self.skip_budget = 4;
             self.select(index, true, self.state.status != Status::Paused);
         }
     }
@@ -942,17 +966,31 @@ impl Actor {
         let paused = self.state.status == Status::Paused;
         match result {
             Ok(()) if !paused => {
-                self.skip_budget = 4;
                 self.advance(true);
             }
             Ok(()) => self.drop_audio(),
             Err(error) => {
-                self.drop_audio();
-                self.state.status = Status::Paused;
-                self.state.error = Some(error.to_string());
-                if self.skip_budget > 0 && error.is::<MediaUnavailable>() {
-                    self.skip_budget -= 1;
-                    self.advance(false);
+                let preview = error.is::<audio::PreviewSkipped>();
+                let skip = preview && self.skip_previews
+                    || error.is::<MediaUnavailable>() && self.storage.settings().skip_unavailable;
+                if !paused && preview && !self.skip_previews {
+                    self.start();
+                } else {
+                    let advanced = !paused
+                        && skip
+                        && self
+                            .queue
+                            .index
+                            .is_some_and(|index| self.skipped.insert(index))
+                        && (self.feed_source().is_none()
+                            || self.skipped.len() < MAX_CONSECUTIVE_FEED_SKIPS)
+                        && self.advance(false);
+                    if !advanced {
+                        self.drop_audio();
+                        self.state.status = Status::Paused;
+                        self.state.media_active = false;
+                        self.state.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -1064,6 +1102,7 @@ impl Actor {
         self.upcoming = None;
         self.heart_seed = None;
         self.seeded = false;
+        self.skipped.clear();
         self.reset_shuffle();
         let mut likes = self.likes.lock().unwrap();
         likes.account = id;
@@ -1135,6 +1174,7 @@ impl Actor {
                 let track = &mut Arc::make_mut(&mut self.queue.items)[index];
                 track.artists = details.artists;
                 track.album_id = details.album_id;
+                track.region_restricted = details.region_restricted;
                 self.state.track = Some(track.clone());
                 self.save();
             }

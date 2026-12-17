@@ -18,6 +18,8 @@ pub struct Settings {
     pub desktop_lyrics: bool,
     pub open_web_on_start: bool,
     pub output_device: Option<OutputDevice>,
+    pub skip_unavailable: bool,
+    pub skip_previews: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +36,8 @@ impl Default for Settings {
             desktop_lyrics: false,
             open_web_on_start: true,
             output_device: None,
+            skip_unavailable: true,
+            skip_previews: true,
         }
     }
 }
@@ -111,6 +115,7 @@ pub struct ProxySettings {
     pub mode: ProxyMode,
     pub address: String,
     pub username: String,
+    pub on_demand: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -182,6 +187,8 @@ pub struct Media {
     pub album_id: Option<u64>,
     pub duration_ms: u64,
     pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub region_restricted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

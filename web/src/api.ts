@@ -74,7 +74,7 @@ export interface Profile {
 export interface Settings {
   theme: Theme
   quality: Quality
-  proxy: { mode: ProxyMode; address: string; username: string }
+  proxy: { mode: ProxyMode; address: string; username: string; on_demand: boolean }
   volume: number
   mode: Mode
   port: number
@@ -83,6 +83,8 @@ export interface Settings {
   desktop_lyrics: boolean
   open_web_on_start: boolean
   output_device: OutputDevice | null
+  skip_unavailable: boolean
+  skip_previews: boolean
 }
 
 export interface OutputDevice {

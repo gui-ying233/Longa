@@ -35,6 +35,17 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
+#[derive(Debug)]
+pub struct NoSystemProxy;
+
+impl std::fmt::Display for NoSystemProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("系统未配置代理")
+    }
+}
+
+impl std::error::Error for NoSystemProxy {}
+
 pub fn retryable_status(status: StatusCode) -> bool {
     status.is_server_error()
         || matches!(
@@ -93,6 +104,7 @@ pub struct Transport {
     inner: Arc<Mutex<Arc<Generation>>>,
     traffic: Arc<Traffic>,
     priority: Priority,
+    region_retry: Option<Arc<Generation>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,6 +131,7 @@ impl Drop for MediaDemand {
 
 struct Generation {
     route: Route,
+    on_demand: bool,
     clients: Mutex<HashMap<Option<Url>, Client>>,
     preferred: Mutex<HashMap<String, Url>>,
     cancellation: CancellationToken,
@@ -159,13 +172,17 @@ impl Transport {
     pub fn new(settings: &ProxySettings, password: Option<&str>) -> Self {
         let route = Route::from_settings(settings, password).unwrap_or(Route::Unavailable);
         Self {
-            inner: Arc::new(Mutex::new(Arc::new(Generation::new(route)))),
+            inner: Arc::new(Mutex::new(Arc::new(Generation::new(
+                route,
+                settings.on_demand,
+            )))),
             traffic: Arc::new(Traffic {
                 startup: watch::channel(0).0,
                 artwork: Arc::new(Semaphore::new(2)),
                 pages: Arc::new(Semaphore::new(1)),
             }),
             priority: Priority::Interactive,
+            region_retry: None,
         }
     }
 
@@ -174,6 +191,14 @@ impl Transport {
             priority,
             ..self.clone()
         }
+    }
+
+    pub fn for_region_retry(&self) -> Option<Self> {
+        let generation = self.inner.lock().unwrap().clone();
+        (generation.on_demand && !matches!(generation.route, Route::Direct)).then(|| Self {
+            region_retry: Some(generation),
+            ..self.clone()
+        })
     }
 
     pub fn is_prefetch(&self) -> bool {
@@ -204,7 +229,7 @@ impl Transport {
         let route = Route::from_settings(settings, password)?;
         let mut current = self.inner.lock().unwrap();
         current.cancellation.cancel();
-        *current = Arc::new(Generation::new(route));
+        *current = Arc::new(Generation::new(route, settings.on_demand));
         Ok(())
     }
 
@@ -235,7 +260,11 @@ impl Transport {
         mut headers: HeaderMap,
         form: Option<Vec<(&str, String)>>,
     ) -> Result<Reply> {
-        let generation = self.inner.lock().unwrap().clone();
+        let require_proxy = self.region_retry.is_some();
+        let generation = self
+            .region_retry
+            .clone()
+            .unwrap_or_else(|| self.inner.lock().unwrap().clone());
         if !matches!(resource, Resource::Release) {
             let urgency = match self.priority {
                 Priority::Playback => "u=0",
@@ -249,7 +278,7 @@ impl Transport {
             for _ in 0..=5 {
                 ensure!(resource.allows(&url), "服务返回了无法使用的地址");
                 let mut response = generation
-                    .request(&url, &method, &headers, form.as_deref())
+                    .request(&url, &method, &headers, form.as_deref(), require_proxy)
                     .await;
                 if method == Method::GET
                     && response
@@ -258,7 +287,7 @@ impl Transport {
                 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     response = generation
-                        .request(&url, &method, &headers, form.as_deref())
+                        .request(&url, &method, &headers, form.as_deref(), require_proxy)
                         .await;
                 }
                 let response = response?;
@@ -290,16 +319,20 @@ impl Transport {
 }
 
 impl Generation {
-    fn new(route: Route) -> Self {
+    fn new(route: Route, on_demand: bool) -> Self {
         Self {
             route,
+            on_demand,
             clients: Mutex::new(HashMap::new()),
             preferred: Mutex::new(HashMap::new()),
             cancellation: CancellationToken::new(),
         }
     }
 
-    async fn proxies(&self, target: &Url) -> Result<Vec<Option<Url>>> {
+    async fn proxies(&self, target: &Url, require_proxy: bool) -> Result<Vec<Option<Url>>> {
+        if self.on_demand && !require_proxy {
+            return Ok(vec![None]);
+        }
         match &self.route {
             Route::Direct => Ok(vec![None]),
             Route::Custom(url) => Ok(vec![Some(url.clone())]),
@@ -309,6 +342,9 @@ impl Generation {
                 let proxies =
                     tokio::task::spawn_blocking(move || system_proxy::resolve(&target)).await??;
                 if proxies.is_empty() {
+                    if require_proxy {
+                        return Err(NoSystemProxy.into());
+                    }
                     Ok(vec![None])
                 } else {
                     Ok(proxies.into_iter().map(Some).collect())
@@ -323,8 +359,9 @@ impl Generation {
         method: &Method,
         headers: &HeaderMap,
         form: Option<&[(&str, String)]>,
+        require_proxy: bool,
     ) -> Result<Response> {
-        let mut candidates = self.proxies(target).await?;
+        let mut candidates = self.proxies(target, require_proxy).await?;
         let origin = target.origin().ascii_serialization();
         if let Some(preferred) = self.preferred.lock().unwrap().get(&origin)
             && let Some(position) = candidates
