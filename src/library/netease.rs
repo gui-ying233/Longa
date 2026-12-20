@@ -136,13 +136,14 @@ pub struct StreamLocation {
 #[derive(Debug)]
 pub enum MediaUnavailable {
     NoSource,
+    NotFound,
     Region,
 }
 
 impl std::fmt::Display for MediaUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NoSource => "暂无可播音源",
+            Self::NoSource | Self::NotFound => "暂无可播音源",
             Self::Region => "这首歌在当前地区不可播放",
         })
     }
@@ -841,20 +842,26 @@ impl Netease {
         let user = self.session();
         let cookie = user.as_ref().map(|user| user.cookie.as_str());
         let result = self.lookup_media_url(track.id, quality, cookie).await;
-        let restricted = match result
+        let Some(unavailable) = result
             .as_ref()
             .err()
             .and_then(|error| error.downcast_ref::<MediaUnavailable>())
-        {
-            Some(MediaUnavailable::Region) => true,
-            Some(MediaUnavailable::NoSource) => track.region_restricted,
-            None => false,
+        else {
+            return result;
         };
-        if !restricted || track.kind != MediaKind::Song {
+        let restricted = track.region_restricted || matches!(unavailable, MediaUnavailable::Region);
+        if track.kind != MediaKind::Song
+            || (!restricted && !matches!(unavailable, MediaUnavailable::NotFound))
+        {
             return result;
         }
-        let Some(transport) = self.transport.for_region_retry() else {
-            return Err(MediaUnavailable::Region.into());
+        let reason = if restricted {
+            MediaUnavailable::Region
+        } else {
+            MediaUnavailable::NotFound
+        };
+        let Some(transport) = self.transport.for_on_demand_retry() else {
+            return Err(reason.into());
         };
         let proxy = Self {
             transport,
@@ -865,7 +872,7 @@ impl Netease {
             .await
             .map_err(|error| {
                 if error.is::<NoSystemProxy>() {
-                    error.context(MediaUnavailable::Region)
+                    error.context(reason)
                 } else {
                     error
                 }
@@ -883,6 +890,7 @@ impl Netease {
             (quality != Quality::Standard).then_some(Quality::Standard),
         ];
         let mut preview = None;
+        let mut not_found = true;
         for quality in levels.into_iter().flatten() {
             let response = self.request(Protocol::APP, "/api/song/enhance/player/url/v1",
                 json!({"ids": format!("[{id}]"), "level": quality.level(), "encodeType": "flac"}),
@@ -904,14 +912,21 @@ impl Netease {
                 return Err(error);
             }
             let Some(item) = rows(&body["data"]).first() else {
+                not_found = false;
                 continue;
             };
             if restricted_region(item) {
                 return Err(MediaUnavailable::Region.into());
             }
             let Some(url) = text(&item["url"]) else {
+                not_found &= response_code(&body) == Some(200)
+                    && response_code(item) == Some(404)
+                    && ["message", "msg"]
+                        .iter()
+                        .all(|&key| text(&body[key]).is_none() && text(&item[key]).is_none());
                 continue;
             };
+            not_found = false;
             let window = &item["freeTrialInfo"];
             let excerpt = if window.is_null() {
                 None
@@ -940,7 +955,13 @@ impl Netease {
             }
             preview.get_or_insert(location);
         }
-        preview.ok_or_else(|| MediaUnavailable::NoSource.into())
+        preview.ok_or_else(|| {
+            if not_found {
+                MediaUnavailable::NotFound.into()
+            } else {
+                MediaUnavailable::NoSource.into()
+            }
+        })
     }
 
     async fn call(

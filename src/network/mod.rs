@@ -104,7 +104,7 @@ pub struct Transport {
     inner: Arc<Mutex<Arc<Generation>>>,
     traffic: Arc<Traffic>,
     priority: Priority,
-    region_retry: Option<Arc<Generation>>,
+    on_demand_retry: Option<Arc<Generation>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,7 +182,7 @@ impl Transport {
                 pages: Arc::new(Semaphore::new(1)),
             }),
             priority: Priority::Interactive,
-            region_retry: None,
+            on_demand_retry: None,
         }
     }
 
@@ -193,10 +193,10 @@ impl Transport {
         }
     }
 
-    pub fn for_region_retry(&self) -> Option<Self> {
+    pub fn for_on_demand_retry(&self) -> Option<Self> {
         let generation = self.inner.lock().unwrap().clone();
         (generation.on_demand && !matches!(generation.route, Route::Direct)).then(|| Self {
-            region_retry: Some(generation),
+            on_demand_retry: Some(generation),
             ..self.clone()
         })
     }
@@ -260,9 +260,9 @@ impl Transport {
         mut headers: HeaderMap,
         form: Option<Vec<(&str, String)>>,
     ) -> Result<Reply> {
-        let require_proxy = self.region_retry.is_some();
+        let require_proxy = self.on_demand_retry.is_some();
         let generation = self
-            .region_retry
+            .on_demand_retry
             .clone()
             .unwrap_or_else(|| self.inner.lock().unwrap().clone());
         if !matches!(resource, Resource::Release) {

@@ -99,7 +99,7 @@ function networkSettings(pane: HTMLElement, context: PreferencesContext): void {
   const password = field('密码', 'proxy-password', '', 'password')
   password.input.autocomplete = 'new-password'
   const onDemand = preferenceToggle('按需代理', context.settings.proxy.on_demand)
-  const routing = el('p', 'settings-hint', '仅在歌曲受地区限制时，使用代理重试这首歌。')
+  const routing = el('p', 'settings-hint', '直连遇到地区限制或只返回音源 404 时，通过代理重试该曲。')
   routing.id = 'proxy-routing'
   onDemand.input.setAttribute('aria-describedby', routing.id)
   custom.append(address.label, username.label, password.label)
