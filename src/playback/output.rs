@@ -70,6 +70,7 @@ impl OutputControl {
 pub(super) struct Segment {
     pub cancel: CancellationToken,
     pub activated: Notify,
+    pub primed: Notify,
     selected: AtomicBool,
     pub buffering: AtomicBool,
     pub frames: AtomicU64,
@@ -87,6 +88,7 @@ impl Segment {
         Self {
             cancel,
             activated: Notify::new(),
+            primed: Notify::new(),
             selected: AtomicBool::new(false),
             buffering: AtomicBool::new(true),
             frames: AtomicU64::new(0),
@@ -142,6 +144,10 @@ impl Segment {
         let success = result.is_ok();
         *self.result.lock().unwrap() = Some(result);
         let _ = self.eof.set(success);
+        // EOF lets even a short final buffer play below the usual prefill threshold.
+        if self.buffering.load(Relaxed) {
+            self.primed.notify_one();
+        }
     }
 
     pub fn take_result(&self) -> Option<Result<()>> {

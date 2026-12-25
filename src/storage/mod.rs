@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::model::{Preview, RecentTrack, SavedPlayback, Settings};
 
 pub mod credentials;
+
+const JSON_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct Storage {
@@ -147,8 +149,12 @@ impl Storage {
 
 pub(crate) fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(file.as_file_mut(), value)?;
-    file.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::with_capacity(JSON_BUFFER_BYTES, file.as_file_mut());
+        serde_json::to_writer(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
     file.as_file().sync_all()?;
     file.persist(directory.join(name))
         .with_context(|| format!("无法保存 {name}"))?;
@@ -157,7 +163,7 @@ pub(crate) fn save_json(directory: &Path, name: &str, value: &impl Serialize) ->
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let file = File::open(path).ok()?;
-    match serde_json::from_reader(file) {
+    match serde_json::from_reader(BufReader::with_capacity(JSON_BUFFER_BYTES, file)) {
         Ok(value) => Some(value),
         Err(error) => {
             eprintln!("Longa: {}: {error}", path.file_name()?.to_string_lossy());

@@ -330,6 +330,15 @@ impl Actor {
                     if quit { return; }
                 }
                 Some(event) = audio_events.recv() => self.audio_event(event),
+                _ = async {
+                    if let Some(audio) = &mut self.audio {
+                        audio.wait_for_playback().await;
+                    }
+                }, if self.audio.is_some() && matches!(self.state.status, Status::Buffering | Status::Recovering) => {
+                    self.settle_handoff(false);
+                    self.read_clock();
+                    self.publish();
+                }
                 Some(event) = async_events.recv() => self.resolve(event),
                 _ = self.likes_changed.notified() => self.publish(),
                 Ok(()) = account.changed() => {
@@ -429,16 +438,17 @@ impl Actor {
                     self.read_clock();
                     self.retry_at = None;
                     self.state.status = Status::Paused;
-                    if let Some(audio) = &self.audio {
+                    if let Some(audio) = &mut self.audio {
                         audio.pause(true);
                         self.paused_since = Some(Instant::now());
                     }
                     self.save();
-                } else if let Some(audio) = &self.audio {
+                } else if let Some(audio) = &mut self.audio {
                     self.paused_since = None;
-                    self.state.status = Status::Playing;
                     self.last_audio_progress = Instant::now();
                     audio.pause(false);
+                    self.state.status = Status::Buffering;
+                    self.read_clock();
                 } else {
                     ensure!(self.state.track.is_some(), "请先选择一首歌曲");
                     let (start, end) = self.state.playable_bounds();

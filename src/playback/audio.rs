@@ -16,7 +16,7 @@ use symphonia::core::{
     units::Time,
 };
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     library::netease::Netease,
@@ -62,13 +62,22 @@ pub struct Active {
     id: u64,
     control: Arc<OutputControl>,
     segment: Arc<Segment>,
+    frame_check_until: Option<Instant>,
     queue: mpsc::Sender<DecodeJob>,
 }
 
 struct DecodeJob {
     segment: Arc<Segment>,
-    request: PlaybackRequest,
-    demand: Option<MediaDemand>,
+    input: JobInput,
+}
+
+enum JobInput {
+    Initial {
+        start_ms: u64,
+        demand: MediaDemand,
+        task: AbortOnDropHandle<Result<Prepared>>,
+    },
+    Staged(PlaybackRequest),
 }
 
 #[derive(Clone)]
@@ -161,17 +170,26 @@ impl Active {
         let control = Arc::new(OutputControl::new(output.volume));
         let segment = Arc::new(Segment::new(control.cancel.child_token()));
         let (queue, jobs) = mpsc::channel(4);
-        let first = DecodeJob {
-            segment: segment.clone(),
-            request,
-            demand: Some(client.transport.media_starting()),
-        };
         segment.activate();
         let context = AudioSourceContext {
             client,
             directory,
             cache,
             events,
+        };
+        // The first source needs no device format. Only PCM production must wait for it.
+        let first = DecodeJob {
+            segment: segment.clone(),
+            input: JobInput::Initial {
+                start_ms: request.start_ms,
+                demand: context.client.transport.media_starting(),
+                task: AbortOnDropHandle::new(tokio::spawn(prepare(
+                    context.clone(),
+                    request,
+                    segment.clone(),
+                    Priority::Playback,
+                ))),
+            },
         };
         let id = output.id;
         tokio::spawn(run_output(
@@ -186,6 +204,7 @@ impl Active {
             id,
             control,
             segment,
+            frame_check_until: None,
             queue,
         }
     }
@@ -199,8 +218,7 @@ impl Active {
         self.queue
             .try_send(DecodeJob {
                 segment: segment.clone(),
-                request,
-                demand: None,
+                input: JobInput::Staged(request),
             })
             .ok()?;
         Some(segment)
@@ -210,6 +228,7 @@ impl Active {
         self.segment.stop();
         segment.activate();
         self.segment = segment;
+        self.frame_check_until = None;
     }
 
     pub fn result(&self) -> Option<Result<()>> {
@@ -229,15 +248,36 @@ impl Active {
     }
 
     pub fn buffering(&self) -> bool {
-        self.segment.buffering.load(Relaxed)
+        self.segment.buffering.load(Relaxed) || self.segment.frames.load(Relaxed) == 0
+    }
+
+    pub(super) async fn wait_for_playback(&mut self) {
+        // The decoder wakes us, not the real-time callback. Keep the deadline across
+        // select! interruptions and fall back to the normal tick on a stalled device.
+        while self.buffering() {
+            if self
+                .frame_check_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            } else {
+                self.segment.primed.notified().await;
+                self.frame_check_until = Some(Instant::now() + Duration::from_millis(120));
+            }
+        }
+        self.frame_check_until = None;
     }
 
     pub fn downloaded(&self) -> bool {
         self.segment.downloaded.get().and_then(|value| value.get()) == Some(&true)
     }
 
-    pub fn pause(&self, paused: bool) {
+    pub fn pause(&mut self, paused: bool) {
         self.control.paused.store(paused, Relaxed);
+        // A pause can interrupt the check after its notification was consumed.
+        if paused && self.frame_check_until.take().is_some() && self.buffering() {
+            self.segment.primed.notify_one();
+        }
     }
 
     pub fn volume(&self, value: f32, immediate: bool) {
@@ -251,13 +291,53 @@ impl Drop for Active {
     }
 }
 
+impl JobInput {
+    async fn resolve(
+        self,
+        source: &AudioSourceContext,
+        segment: &Arc<Segment>,
+    ) -> Result<(u64, Option<MediaDemand>, Prepared)> {
+        match self {
+            Self::Initial {
+                start_ms,
+                demand,
+                task,
+            } => {
+                let prepared = task
+                    .await
+                    .map_err(|_| RestartOutput("音源准备任务已停止"))??;
+                Ok((start_ms, Some(demand), prepared))
+            }
+            Self::Staged(request) => {
+                let start_ms = request.start_ms;
+                let (priority, demand) = if segment.is_selected() {
+                    (
+                        Priority::Playback,
+                        Some(source.client.transport.media_starting()),
+                    )
+                } else {
+                    (Priority::Upcoming, None)
+                };
+                let prepared = prepare(source.clone(), request, segment.clone(), priority).await?;
+                Ok((start_ms, demand, prepared))
+            }
+        }
+    }
+}
+
 async fn prepare(
-    client: &Netease,
-    directory: PathBuf,
-    cache: &AudioCache,
-    request: &PlaybackRequest,
+    source: AudioSourceContext,
+    request: PlaybackRequest,
     segment: Arc<Segment>,
+    priority: Priority,
 ) -> Result<Prepared> {
+    let AudioSourceContext {
+        mut client,
+        directory,
+        cache,
+        ..
+    } = source;
+    client.transport = client.transport.prioritized(priority);
     let key = format!("{}-{}", request.track.id, request.quality.level());
     let generation = cache.generation();
     if let Some(source) = cache.authorized(&key)
@@ -291,7 +371,7 @@ async fn prepare(
             url: location.url,
             transport: location.transport,
             downloaded: downloaded.clone(),
-            cache: cache.clone(),
+            cache,
             key,
             source: metadata.clone(),
             segment,
@@ -326,18 +406,37 @@ async fn run_output(
     mut jobs: mpsc::Receiver<DecodeJob>,
     source: AudioSourceContext,
 ) {
-    let open = tokio::task::spawn_blocking({
+    if control.cancel.is_cancelled() {
+        return;
+    }
+    let mut open = tokio::task::spawn_blocking({
         let control = control.clone();
         move || Output::open(&choose_output(device.as_deref())?, control)
     });
-    let result = match open.await {
-        Ok(Ok(mut output)) => {
+    let opened = tokio::select! {
+        biased;
+        _ = control.cancel.cancelled() => {
+            // Release the download and foreground demand even if the driver is still opening.
+            drop(first);
+            open.abort();
+            if let Ok(Ok(output)) = open.await {
+                tokio::task::spawn_blocking(move || drop(output)).await.ok();
+            }
+            return;
+        }
+        result = &mut open => result,
+    };
+    let result = match opened.unwrap_or_else(|_| Err(RestartOutput("音频线程已停止").into()))
+    {
+        Ok(mut output) => {
             let result = run_jobs(id, &control, &mut output, first, &mut jobs, &source).await;
             tokio::task::spawn_blocking(move || drop(output)).await.ok();
             result
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(RestartOutput("音频线程已停止").into()),
+        Err(error) => {
+            drop(first);
+            Err(error)
+        }
     };
     if let Err(error) = result
         && !control.cancel.is_cancelled()
@@ -387,14 +486,13 @@ async fn run_jobs(
 
 async fn render_job(
     id: u64,
-    mut job: DecodeJob,
+    job: DecodeJob,
     producer: HeapProd<Frame>,
     rate: u32,
     source: AudioSourceContext,
 ) {
-    let demand = job.demand.take();
-    let segment = &job.segment;
-    segment.finish(render(id, &job, &source, producer, rate, demand).await);
+    let DecodeJob { segment, input } = job;
+    segment.finish(render(id, &segment, input, &source, producer, rate).await);
     tokio::select! {
         biased;
         _ = segment.cancel.cancelled() => return,
@@ -419,33 +517,24 @@ async fn render_job(
 
 async fn render(
     id: u64,
-    job: &DecodeJob,
+    signal: &Arc<Segment>,
+    input: JobInput,
     source: &AudioSourceContext,
     producer: HeapProd<Frame>,
     rate: u32,
-    demand: Option<MediaDemand>,
 ) -> Result<()> {
-    let signal = &job.segment;
-    let request = &job.request;
-    let mut client = source.client.clone();
-    let selected = signal.is_selected();
-    client.transport = client.transport.prioritized(if selected {
-        Priority::Playback
-    } else {
-        Priority::Upcoming
-    });
-    let demand = demand.or_else(|| selected.then(|| client.transport.media_starting()));
+    let (start_ms, demand, prepared) = tokio::select! {
+        biased;
+        _ = signal.cancel.cancelled() => return Ok(()),
+        result = input.resolve(source, signal) => result?,
+    };
     let Prepared {
         mut input,
         stop_download,
         extension,
         preview,
         downloaded,
-    } = tokio::select! {
-        biased;
-        _ = signal.cancel.cancelled() => return Ok(()),
-        result = prepare(&client, source.directory.clone(), &source.cache, request, signal.clone()) => result?,
-    };
+    } = prepared;
     let cached = downloaded.get() == Some(&true);
     let _ = signal.downloaded.set(downloaded);
     if cached {
@@ -453,8 +542,8 @@ async fn render(
     }
     let (position_ms, offset_ms, remaining_ms) = match preview {
         Some(clip) => {
-            let position = if (clip.start_ms..clip.end_ms).contains(&request.start_ms) {
-                request.start_ms
+            let position = if (clip.start_ms..clip.end_ms).contains(&start_ms) {
+                start_ms
             } else {
                 clip.start_ms
             };
@@ -464,7 +553,7 @@ async fn render(
                 Some(clip.end_ms - position),
             )
         }
-        None => (request.start_ms, request.start_ms, None),
+        None => (start_ms, start_ms, None),
     };
     let _ = signal.start.set((position_ms, preview));
     let streaming = stop_download.is_some();
@@ -560,21 +649,29 @@ fn decode(
 
     let mut remaining =
         remaining_ms.map_or(u64::MAX, |ms| ms.saturating_mul(u64::from(rate)) / 1_000);
-    let mut decoded_any = false;
-    let mut priming = prefill_frames(rate);
+    let prefill = prefill_frames(rate) as u64;
+    let mut produced = 0u64;
+    let mut primed_at = None;
     let mut emit = |frames: &[Frame]| {
         let count = (frames.len() as u64).min(remaining) as usize;
         let mut frames = &frames[..count];
         let mut delay = 8;
         while !frames.is_empty() && !signal.cancel.is_cancelled() {
+            // Sample before pushing: the callback can consume the new frames immediately.
+            let waiting_at = signal
+                .buffering
+                .load(Relaxed)
+                .then(|| signal.frames.load(Relaxed));
             let written = producer.push_slice(frames);
-            if demand.is_some() {
-                priming = priming.saturating_sub(written);
-                if priming == 0 {
-                    demand = None;
-                }
+            produced += written as u64;
+            if let Some(consumed) = waiting_at
+                && primed_at != Some(consumed)
+                && produced >= consumed + prefill
+            {
+                demand = None;
+                primed_at = Some(consumed);
+                signal.primed.notify_one();
             }
-            decoded_any |= written > 0;
             frames = &frames[written..];
             if !frames.is_empty() {
                 std::thread::sleep(Duration::from_millis(if signal.started() {
@@ -680,7 +777,7 @@ fn decode(
         }
     }
     ensure!(
-        decoded_any || signal.cancel.is_cancelled(),
+        produced > 0 || signal.cancel.is_cancelled(),
         "音源中没有可播放的音频"
     );
     Ok(())

@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -239,7 +239,9 @@ impl AudioCache {
                 }
                 let path = entry.path();
                 let info = File::open(path.join("source.json")).ok()?;
-                let size = serde_json::from_reader::<_, Record>(&info).ok()?.length;
+                let size = serde_json::from_reader::<_, Record>(BufReader::new(&info))
+                    .ok()?
+                    .length;
                 let info = info.metadata().ok()?;
                 Some((path, info.modified().ok(), size))
             })
@@ -275,7 +277,7 @@ impl Record {
 
     fn open(entry: &Path, source: &AudioSource) -> Option<(Self, File)> {
         let metadata = File::open(entry.join("source.json")).ok()?;
-        let record: Record = serde_json::from_reader(&metadata).ok()?;
+        let record: Record = serde_json::from_reader(BufReader::new(&metadata)).ok()?;
         if !record.matches(source) || !(1..=MAX_BYTES).contains(&record.length) {
             return None;
         }
